@@ -143,9 +143,11 @@ public func unixAddress(path: String) throws -> sockaddr_un {
     return address
 }
 
+public let localIPCMaximumFrameSize = 1_048_576
+
 public func readFrame(
     descriptor: Int32,
-    maximum: Int = 1_048_576,
+    maximum: Int = localIPCMaximumFrameSize,
     timeoutSeconds: Int = 2
 ) throws -> Data {
     let deadline = DispatchTime.now().uptimeNanoseconds

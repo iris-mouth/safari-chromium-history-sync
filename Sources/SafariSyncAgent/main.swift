@@ -2,6 +2,7 @@ import Darwin
 import AppKit
 import Foundation
 import os
+import Security
 import SafariSyncCore
 
 private final class AgentRuntime: @unchecked Sendable {
@@ -39,22 +40,6 @@ private final class AgentRuntime: @unchecked Sendable {
             return
         }
 
-        let stateSecret: Data
-        #if DEBUG
-        let temporaryRoot = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path + "/"
-        let testSecret = ProcessInfo.processInfo.environment["SAFARI_SYNC_SYNTHETIC_TEST"] == "1"
-            && runtimeDirectory.resolvingSymlinksInPath().path.hasPrefix(temporaryRoot)
-            && historyURL.resolvingSymlinksInPath().path.hasPrefix(temporaryRoot)
-        if testSecret { stateSecret = Data(repeating: 73, count: 32) }
-        else {
-            do { stateSecret = try KeychainRootSecret.load(createIfMissing: true) }
-            catch { block(AgentIssueCode.keychainUnavailable); return }
-        }
-        #else
-        do { stateSecret = try KeychainRootSecret.load(createIfMissing: true) }
-        catch { block(AgentIssueCode.keychainUnavailable); return }
-        #endif
-
         let history = SafariHistoryStore(
             databaseURL: historyURL,
             ledgerURL: runtimeDirectory.appendingPathComponent("delivery-ledger.sqlite"),
@@ -62,8 +47,7 @@ private final class AgentRuntime: @unchecked Sendable {
         )
         let readyService = AgentService(
             history: history,
-            stateURL: runtimeDirectory.appendingPathComponent("state.sealed"),
-            secret: stateSecret,
+            stateURL: runtimeDirectory.appendingPathComponent("state.json"),
             agentBuild: agentBuild,
             compatibility: compatibility, collector: collector
         )
@@ -80,10 +64,32 @@ private final class AgentRuntime: @unchecked Sendable {
             return
         }
         do {
+            try readyService.migrateLegacyState {
+                #if DEBUG
+                let temporary = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path + "/"
+                if ProcessInfo.processInfo.environment["SAFARI_SYNC_SYNTHETIC_TEST"] == "1",
+                   runtimeDirectory.resolvingSymlinksInPath().path.hasPrefix(temporary),
+                   historyURL.resolvingSymlinksInPath().path.hasPrefix(temporary) {
+                    return Data(repeating: 73, count: 32)
+                }
+                #endif
+                return try KeychainRootSecret.loadLegacy()
+            }
             if let pair { try readyService.reconcilePair(revision: pair.revision, onStartup: true) }
             if pair?.since == nil { try readyService.setSyncEnabled(false) }
+        } catch IPCError.keyUnavailable(let status) where status != errSecItemNotFound {
+            block(AgentIssueCode.keychainUnavailable)
+            return
+        } catch let error as SafariHistoryError {
+            block(issue(for: error))
+            return
         } catch {
-            block(AgentIssueCode.stateUnreadable)
+            lock.withLock {
+                service = readyService
+                self.history = history
+                runtimeState = "blocked"
+                issueCode = AgentIssueCode.forStateError(error)
+            }
             return
         }
         lock.withLock { service = readyService; self.history = history }
@@ -97,18 +103,33 @@ private final class AgentRuntime: @unchecked Sendable {
             return
         }
 
-        let timer = makeCloudTrigger(service: readyService)
-        let initialHealth = try? readyService.status()
+        markReady(service: readyService)
+    }
+
+    private func markReady(service: AgentService, after issue: String? = nil) {
         lock.withLock {
-            service = readyService
-            self.history = history
-            runtimeState = initialHealth?.issueCode == AgentIssueCode.stateUnreadable
-                ? "blocked"
-                : "ready"
-            issueCode = initialHealth?.issueCode
+            if let issue, issueCode != issue { return }
+            runtimeState = "ready"
+            issueCode = nil
+            guard cloudTrigger == nil else { return }
+            let timer = makeCloudTrigger(service: service)
             cloudTrigger = timer
+            timer.resume()
         }
-        timer.resume()
+    }
+
+    private func retrySafariAccess() {
+        let issue = AgentIssueCode.safariAccessUnavailable
+        let components = lock.withLock { issueCode == issue ? (service, history) : (nil, nil) }
+        guard let service = components.0, let history = components.1 else { return }
+        do {
+            try history.validateAccessAndSchema()
+            markReady(service: service, after: issue)
+        } catch SafariHistoryError.incompatibleSchema {
+            lock.withLock {
+                if issueCode == issue { issueCode = AgentIssueCode.runtimeUnsupported }
+            }
+        } catch { return }
     }
 
     private var outdatedExtensionFamily: String?
@@ -127,8 +148,9 @@ private final class AgentRuntime: @unchecked Sendable {
             let instance = try HistoryCollector(databaseURL: runtimeDirectory.appendingPathComponent("Viewing/history.sqlite"))
             let timer = DispatchSource.makeTimerSource(queue: collectionQueue)
             timer.schedule(deadline: .now() + 1, repeating: 30, leeway: .seconds(1))
-            timer.setEventHandler {
-                try? instance.collectAll(onlyIfEnabled: true)
+            timer.setEventHandler { [weak self] in
+                self?.retrySafariAccess()
+                try? instance.collectAll(onlyIfEnabled: true, reuseScansFor: .seconds(15 * 60))
             }
             lock.withLock { collector = instance; collectionTimer = timer }
             timer.resume()
@@ -210,14 +232,19 @@ private final class AgentRuntime: @unchecked Sendable {
         return try service.inspectSafariCursor()
     }
 
+    private var pendingEnableRevision: String?
+
     func setSyncEnabled(_ enabled: Bool) throws -> HealthSnapshot {
         guard let service = lock.withLock({ self.service }) else { throw TypedError(code: "AGENT_INITIALIZING", retryable: true) }
         guard let collector else { throw TypedError(code: "COLLECTION_UNAVAILABLE") }
+        pendingEnableRevision = nil
         if enabled {
             guard let pair = try collector.pair(), let profile = pair.extensionID else { throw TypedError(code: "PAIR_NOT_CONNECTED") }
             try service.reconcilePair(revision: pair.revision)
             _ = try service.selectProfile(profile)
             if let inspection = try service.inspectSafariCursor(), !inspection.identityMatches || inspection.anchorState != "matches" {
+                pendingEnableRevision = pair.revision
+                block(inspection.identityMatches ? AgentIssueCode.historyAnchorInvalid : AgentIssueCode.historyIdentityChanged)
                 throw TypedError(code: "SAFARI_CURSOR_CHANGED")
             }
         }
@@ -227,6 +254,7 @@ private final class AgentRuntime: @unchecked Sendable {
     }
 
     func health() throws -> HealthSnapshot {
+        retrySafariAccess()
         let snapshot = lock.withLock { (service, history, runtimeState, issueCode) }
         if snapshot.2 == "blocked", let issue = snapshot.3 {
             return blockedHealth(issue: issue, service: snapshot.0)
@@ -282,7 +310,8 @@ private final class AgentRuntime: @unchecked Sendable {
         }
         if message.operation == "candidateVisits" {
             guard pair.since != nil, pair.revision == message.revision else { throw TypedError(code: "PAIR_CHANGED") }
-            return try JSONEncoder().encode(collector.browserCandidates())
+            guard let service = lock.withLock({ self.service }) else { throw TypedError(code: "AGENT_INITIALIZING", retryable: true) }
+            return try JSONEncoder().encode(service.browserCandidates(profileID: message.profileID))
         }
         if message.operation == "collectRemoval", let revision = message.revision, let before = message.removedAt {
             try collector.removeReported(profile: message.profileID, revision: revision, urls: message.allHistoryRemoved == true ? nil : message.removedURLs ?? [], before: before)
@@ -293,6 +322,7 @@ private final class AgentRuntime: @unchecked Sendable {
             try collector.collectReported(visits, profile: message.profileID, revision: revision)
             return try JSONEncoder().encode(["state":"collected"])
         }
+        retrySafariAccess()
         guard let service = lock.withLock({ runtimeState == "ready" ? service : nil }) else {
             let issue = lock.withLock { issueCode }
             return try JSONEncoder().encode(TypedError(
@@ -315,8 +345,8 @@ private final class AgentRuntime: @unchecked Sendable {
                 retryable: code == AgentIssueCode.safariAccessUnavailable
             ))
         } catch {
-            block(AgentIssueCode.stateUnreadable)
-            return try JSONEncoder().encode(TypedError(code: AgentIssueCode.stateUnreadable))
+            block(AgentIssueCode.forStateError(error))
+            return try JSONEncoder().encode(TypedError(code: AgentIssueCode.forStateError(error)))
         }
     }
 
@@ -334,8 +364,8 @@ private final class AgentRuntime: @unchecked Sendable {
             block(code)
             throw TypedError(code: code, retryable: code == AgentIssueCode.safariAccessUnavailable)
         } catch {
-            block(AgentIssueCode.stateUnreadable)
-            throw TypedError(code: AgentIssueCode.stateUnreadable)
+            block(AgentIssueCode.forStateError(error))
+            throw TypedError(code: AgentIssueCode.forStateError(error))
         }
     }
 
@@ -353,14 +383,17 @@ private final class AgentRuntime: @unchecked Sendable {
             switch operation {
             case RecoveryCommandPolicy.resetSafariCursor:
                 try service.resetSafariCursor()
+                markReady(service: service)
+                if let revision = pendingEnableRevision, try collector?.pair()?.revision == revision {
+                    _ = try setSyncEnabled(true)
+                }
+                pendingEnableRevision = nil
             case RecoveryCommandPolicy.resetAgentState:
                 try service.resetAgentState()
+                markReady(service: service)
+                pendingEnableRevision = nil
             default:
                 throw TypedError(code: "RECOVERY_NOT_ALLOWED")
-            }
-            lock.withLock {
-                runtimeState = "ready"
-                issueCode = nil
             }
             return RecoveryCommandStatus(state: "READY", operation: operation)
         } catch let error as SafariHistoryError {
@@ -370,8 +403,8 @@ private final class AgentRuntime: @unchecked Sendable {
         } catch let error as TypedError {
             throw error
         } catch {
-            block(AgentIssueCode.stateUnreadable)
-            throw TypedError(code: AgentIssueCode.stateUnreadable)
+            block(AgentIssueCode.forStateError(error))
+            throw TypedError(code: AgentIssueCode.forStateError(error))
         }
     }
 
@@ -442,7 +475,7 @@ private final class AgentRuntime: @unchecked Sendable {
             } catch let error as SafariHistoryError {
                 if !error.isTransientContention { self.block(self.issue(for: error)) }
             } catch {
-                self.block(AgentIssueCode.stateUnreadable)
+                self.block(AgentIssueCode.forStateError(error))
             }
         }
         return timer

@@ -51,13 +51,22 @@ public enum HistoryCollectionError: Error {
 public final class HistoryCollector: @unchecked Sendable {
     private let lock = NSLock()
     private let cancellationLock = NSLock()
+    private struct ScanFile: Hashable {
+        let source: String
+        let path: String
+    }
+    private struct CompletedScan {
+        let stamp: [Int64]
+        let finished: ContinuousClock.Instant
+    }
+    private var completedScans: [ScanFile: CompletedScan] = [:]
     private var cancellationVersion: UInt64 = 0
     private let databasePath: String
     private let db: HistoryWriteDB
     private let viewerOrigins: [URL]
 
     public init(databaseURL: URL, viewerOrigins: [URL] = []) throws {
-        self.viewerOrigins = viewerOrigins
+        self.viewerOrigins = viewerOrigins + [URL(string: "http://127.0.0.1:8766")!, URL(string: "http://localhost:8766")!]
         self.databasePath = databaseURL.path
         let directory = databaseURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -178,7 +187,10 @@ public final class HistoryCollector: @unchecked Sendable {
 
     public func setEnabled(_ enabled: Bool) throws {
         if !enabled { cancelCurrent() }
-        try lock.withLock { try db.prepare("UPDATE collection_settings SET value=? WHERE key='enabled'").run([.text(enabled ? "1" : "0")]) }
+        try lock.withLock {
+            completedScans.removeAll()
+            try db.prepare("UPDATE collection_settings SET value=? WHERE key='enabled'").run([.text(enabled ? "1" : "0")])
+        }
     }
     public func isEnabled() throws -> Bool {
         let reader = try HistoryWriteDB(path: databasePath, readOnly: true)
@@ -189,6 +201,7 @@ public final class HistoryCollector: @unchecked Sendable {
     public func setViewerOrigin(_ value: String?) throws {
         cancelCurrent()
         try lock.withLock {
+            completedScans.removeAll()
             var origins = Set(try storedViewerOrigins())
             if let value, !value.isEmpty {
                 guard let url = URL(string: value), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { throw HistoryCollectionError.invalidSource }
@@ -222,6 +235,7 @@ public final class HistoryCollector: @unchecked Sendable {
     public func configure(_ sources: [HistoryCollectionSource], pairEnabled: Bool? = nil, expectedRemoved: Int64? = nil, expectedPending: Int64? = nil, queued: Set<String> = []) throws {
         cancelCurrent()
         try lock.withLock {
+            completedScans.removeAll()
             guard Set(sources.map(\.id)).count == sources.count,
                   sources.allSatisfy({ !$0.id.isEmpty && !$0.path.isEmpty && !$0.browserType.isEmpty }) else { throw HistoryCollectionError.invalidSource }
             try db.transaction {
@@ -311,17 +325,24 @@ public final class HistoryCollector: @unchecked Sendable {
         }()
     }
 
-    /// Runs a full scan for every selected source. Failures are recorded and do
-    /// not stop the other sources. Call again to retry.
-    public func collectAll(onlyIfEnabled: Bool = false) throws {
+    public func collectAll(onlyIfEnabled: Bool = false, reuseScansFor maxAge: Duration = .zero) throws {
         let version = cancellationLock.withLock { cancellationVersion }
         try lock.withLock {
             if onlyIfEnabled, try db.scalarInt("SELECT value='1' FROM collection_settings WHERE key='enabled'") == 0 { return }
             for source in try Self.readSources(db) {
                 if cancelled(version) { return }
                 do {
-                    try collect(source, cancellationVersion: version)
-                    if source.browser == .chromium && !cancelled(version) { try? collectChromiumIcons(source, cancellationVersion: version) }
+                    try scanIfNeeded(ScanFile(source: source.id, path: source.path), maxAge: maxAge) {
+                        try collect(source, cancellationVersion: version)
+                        return try source.browser != .chromium || db.scalarInt("SELECT EXISTS(SELECT 1 FROM api_visits)") == 0
+                    }
+                    if source.browser == .chromium && !cancelled(version) {
+                        let path = URL(fileURLWithPath: source.path).deletingLastPathComponent().appendingPathComponent("Favicons").path
+                        try? scanIfNeeded(ScanFile(source: source.id, path: path), maxAge: maxAge) {
+                            try collectChromiumIcons(source, path: path, cancellationVersion: version)
+                            return true
+                        }
+                    }
                 } catch HistorySourceReadError.waitingForUnlock {
                     try db.transaction {
                         try db.prepare("DELETE FROM scan_visits WHERE source_id=?").run([.text(source.id)])
@@ -341,6 +362,16 @@ public final class HistoryCollector: @unchecked Sendable {
                     }
                 }
             }
+        }
+    }
+
+    private func scanIfNeeded(_ file: ScanFile, maxAge: Duration, scan: () throws -> Bool) throws {
+        let before = try? HistorySourceReader.databaseStamp(file.path)
+        if let previous = completedScans[file], previous.stamp == before,
+           previous.finished.duration(to: .now) < maxAge { return }
+        completedScans.removeValue(forKey: file)
+        if try scan(), let before, before == (try? HistorySourceReader.databaseStamp(file.path)) {
+            completedScans[file] = CompletedScan(stamp: before, finished: .now)
         }
     }
 
@@ -365,8 +396,7 @@ public final class HistoryCollector: @unchecked Sendable {
         let firstImport = state.optionalDouble(2) == nil
         var scannedIdentity = ""
         var publishPartial = false
-        let localOrigins = [URL(string: "http://127.0.0.1:8766")!, URL(string: "http://localhost:8766")!]
-        let origins = viewerOrigins + localOrigins + (try storedViewerOrigins()).compactMap(URL.init(string:))
+        let origins = viewerOrigins + (try storedViewerOrigins()).compactMap(URL.init(string:))
         try HistorySourceReader.scan(path: source.path, browser: source.browser, viewerOrigins: origins, onStart: { identity, stableSnapshot in
             scannedIdentity = identity
             publishPartial = firstImport && stableSnapshot
@@ -407,8 +437,12 @@ public final class HistoryCollector: @unchecked Sendable {
                     """)
                 try mismatch.bind([.text(source.id)])
                 guard try mismatch.step() else { throw HistoryCollectionError.incompatibleDatabase }
-                let disjoint = try db.prepare("SELECT EXISTS(SELECT 1 FROM visits WHERE source_id=? AND NOT EXISTS(SELECT 1 FROM api_visits a WHERE a.visit=visits.id)) AND NOT EXISTS(SELECT 1 FROM visits v JOIN scan_visits n ON v.source_id=n.source_id AND v.native_id=n.native_id WHERE v.source_id=?)")
-                try disjoint.bind([.text(source.id), .text(source.id)])
+                let disjoint = try db.prepare("""
+                    SELECT EXISTS(SELECT 1 FROM scan_visits WHERE source_id=?1)
+                      AND EXISTS(SELECT 1 FROM visits WHERE source_id=?1 AND NOT EXISTS(SELECT 1 FROM api_visits a WHERE a.visit=visits.id))
+                      AND NOT EXISTS(SELECT 1 FROM visits v JOIN scan_visits n ON v.source_id=n.source_id AND v.native_id=n.native_id WHERE v.source_id=?1)
+                    """)
+                try disjoint.bind([.text(source.id)])
                 guard try disjoint.step() else { throw HistoryCollectionError.incompatibleDatabase }
                 if previousIdentity != scannedIdentity || mismatch.int64(0) != 0 || disjoint.int64(0) != 0 {
                     generation = UUID().uuidString
@@ -438,8 +472,7 @@ public final class HistoryCollector: @unchecked Sendable {
         }
     }
 
-    private func collectChromiumIcons(_ source: HistoryCollectionSource, cancellationVersion: UInt64) throws {
-        let iconPath = URL(fileURLWithPath: source.path).deletingLastPathComponent().appendingPathComponent("Favicons").path
+    private func collectChromiumIcons(_ source: HistoryCollectionSource, path iconPath: String, cancellationVersion: UInt64) throws {
         var sourceDB: OpaquePointer?
         guard sqlite3_open_v2(iconPath, &sourceDB, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let sourceDB else {
             if let sourceDB { sqlite3_close(sourceDB) }; throw HistoryCollectionError.sqlite("icons unavailable")
@@ -504,6 +537,14 @@ public final class HistoryCollector: @unchecked Sendable {
             }
         }
     }
+    func resetRouting() throws {
+        try lock.withLock {
+            try db.transaction {
+                try db.exec("UPDATE pair SET since=NULL, revision=lower(hex(randomblob(16))); DELETE FROM delivery_candidates")
+            }
+        }
+    }
+
     public func startRouting(_ enabled: Bool) throws {
         try lock.withLock {
             if enabled {
@@ -540,17 +581,27 @@ public final class HistoryCollector: @unchecked Sendable {
         public let browser: String
         let url: URL
         let title: String?
+
+        fileprivate var browserConfirmation: BrowserCandidate {
+            BrowserCandidate(event: event, nativeID: String(nativeID), visitTime: visitTime, url: url)
+        }
+
+        var browserConfirmationExceedsLimit: Bool {
+            get throws { try browserConfirmation.encodedSize > BrowserCandidate.pageBudget }
+        }
     }
-    public func candidates() throws -> [Candidate] {
+    public func candidates(excludingBrowserURLs deferred: Set<URL> = []) throws -> [Candidate] {
         let reader = try HistoryWriteDB(path: databasePath, readOnly: true)
         let rows = try reader.prepare("""
             SELECT c.seq,c.event,v.native_id,s.browser,v.url,v.title,v.id,(v.visit_seconds+v.visit_fraction)*1000 FROM delivery_candidates c
-            JOIN visits v ON v.id=c.visit JOIN sources s ON s.id=v.source_id ORDER BY c.seq LIMIT 128
+            JOIN visits v ON v.id=c.visit JOIN sources s ON s.id=v.source_id ORDER BY c.seq
             """)
         var result: [Candidate] = []
-        while try rows.step() {
+        while result.count < safariSyncMaximumPageSize, try rows.step() {
             guard let url = URL(string: rows.text(4)!) else { throw HistoryCollectionError.invalidSource }
-            result.append(Candidate(seq: rows.int64(0), event: rows.text(1)!, visitRow: rows.int64(6), visitTime: rows.optionalDouble(7)!, nativeID: rows.int64(2), browser: rows.text(3)!, url: url, title: rows.text(5)))
+            let browser = rows.text(3)!
+            if browser == "chromium", deferred.contains(url) { continue }
+            result.append(Candidate(seq: rows.int64(0), event: rows.text(1)!, visitRow: rows.int64(6), visitTime: rows.optionalDouble(7)!, nativeID: rows.int64(2), browser: browser, url: url, title: rows.text(5)))
         }
         return result
     }
@@ -559,25 +610,34 @@ public final class HistoryCollector: @unchecked Sendable {
         let nativeID: String
         let visitTime: Double
         let url: URL
+
+        fileprivate static let pageBudget = 512 * 1024 - 512
+        fileprivate var encodedSize: Int { get throws { try JSONEncoder().encode(self).count + 1 } }
     }
 
-    public func browserCandidates() throws -> [BrowserCandidate] {
-        var bytes = 512
+    public func browserCandidates(excludingBrowserURLs deferred: Set<URL> = []) throws -> [BrowserCandidate] {
+        var bytes = 0
         var result: [BrowserCandidate] = []
-        for visit in try candidates() where visit.browser == "chromium" {
-            let item = BrowserCandidate(event: visit.event, nativeID: String(visit.nativeID), visitTime: visit.visitTime, url: visit.url)
-            bytes += try JSONEncoder().encode(item).count + 1
-            if bytes > 512 * 1024 { break }
+        for visit in try candidates(excludingBrowserURLs: deferred) where visit.browser == "chromium" {
+            let item = visit.browserConfirmation
+            let size = try item.encodedSize
+            if size > BrowserCandidate.pageBudget { continue }
+            if bytes + size > BrowserCandidate.pageBudget { break }
             result.append(item)
+            bytes += size
         }
         return result
     }
 
-    func containsVisit(_ id: Int64) throws -> Bool {
+    func existingVisits(_ ids: [Int64]) throws -> Set<Int64> {
+        guard !ids.isEmpty else { return [] }
         let reader = try HistoryWriteDB(path: databasePath, readOnly: true)
-        let row = try reader.prepare("SELECT 1 FROM visits WHERE id=?")
-        try row.bind([.integer(id)])
-        return try row.step()
+        let parameters = Array(repeating: "?", count: ids.count).joined(separator: ",")
+        let rows = try reader.prepare("SELECT id FROM visits WHERE id IN (\(parameters))")
+        try rows.bind(ids.map(HistorySQLValue.integer))
+        var result = Set<Int64>()
+        while try rows.step() { result.insert(rows.int64(0)) }
+        return result
     }
     public func removeReported(profile: String, revision: String, urls: [String]?, before: Double) throws {
         try lock.withLock {
@@ -597,17 +657,33 @@ public final class HistoryCollector: @unchecked Sendable {
         }
     }
 
-    func finishCandidate(_ event: String) throws {
-        try lock.withLock { try db.prepare("DELETE FROM delivery_candidates WHERE event=?").run([.text(event)]) }
+    func finishCandidates(_ events: [String]) throws {
+        guard !events.isEmpty else { return }
+        let parameters = Array(repeating: "?", count: events.count).joined(separator: ",")
+        try lock.withLock {
+            try db.prepare("DELETE FROM delivery_candidates WHERE event IN (\(parameters))").run(events.map(HistorySQLValue.text))
+        }
+    }
+    func existingCandidateEvents(_ events: [String]) throws -> Set<String> {
+        guard !events.isEmpty else { return [] }
+        let reader = try HistoryWriteDB(path: databasePath, readOnly: true)
+        try reader.exec("BEGIN")
+        return try Self.existingCandidateEvents(reader, in: events)
+    }
+    private static func existingCandidateEvents(_ reader: HistoryWriteDB, in events: some Collection<String>) throws -> Set<String> {
+        let query = try reader.prepare("SELECT 1 FROM delivery_candidates WHERE event=?")
+        var existing = Set<String>()
+        for event in events {
+            try query.bind([.text(event)])
+            if try query.step() { existing.insert(event) }
+        }
+        return existing
     }
     private static func pendingCount(_ reader: HistoryWriteDB, queued: Set<String>) throws -> Int64 {
-        var total = try reader.scalarInt("SELECT COUNT(*) FROM delivery_candidates")
-        let existing = try reader.prepare("SELECT 1 FROM delivery_candidates WHERE event=?")
-        for id in queued {
-            try existing.bind([.text(id)])
-            if try !existing.step() { total += 1 }
-        }
-        return total
+        let total = try reader.scalarInt("SELECT COUNT(*) FROM delivery_candidates")
+        guard !queued.isEmpty else { return total }
+        let existing = try existingCandidateEvents(reader, in: queued)
+        return total + Int64(queued.count - existing.count)
     }
     public func candidateCount(queued: Set<String> = []) throws -> Int64 {
         try Self.pendingCount(HistoryWriteDB(path: databasePath, readOnly: true), queued: queued)
@@ -652,6 +728,7 @@ public final class HistoryCollector: @unchecked Sendable {
                         VALUES(?,?,?,?,?,?,?,?,?,?)
                         """).run([.text(source.id),.text(generation),.integer(id),.text(visit.url),visit.title.map(HistorySQLValue.text) ?? .null,
                                  .integer(raw),.integer(t.seconds),.real(t.fraction),.text(HistorySearch.normalize(visit.title ?? "")),.text(HistorySearch.normalize(visit.url))])
+                    completedScans.removeValue(forKey: ScanFile(source: source.id, path: source.path))
                     try db.prepare("INSERT INTO api_visits VALUES(last_insert_rowid(),?)").run([.real(now)])
                     accepted = true
                 }
@@ -719,7 +796,7 @@ private final class HistoryWriteDB {
     func exec(_ sql: String) throws {
         guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else { throw HistoryCollectionError.sqlite(String(cString: sqlite3_errmsg(handle))) }
     }
-    func prepare(_ sql: String) throws -> HistoryStatement { try HistoryStatement(db: handle, sql: sql) }
+    func prepare(_ sql: String) throws -> HistoryStatement { try HistoryStatement(db: self, sql: sql) }
     func scalarInt(_ sql: String) throws -> Int64 { let s = try prepare(sql); guard try s.step() else { throw HistoryCollectionError.incompatibleDatabase }; return s.int64(0) }
     func transaction(_ body: () throws -> Void) throws {
         try exec("BEGIN IMMEDIATE")
@@ -727,12 +804,12 @@ private final class HistoryWriteDB {
     }
 }
 private final class HistoryStatement {
-    let db: OpaquePointer
+    let db: HistoryWriteDB
     let handle: OpaquePointer
-    init(db: OpaquePointer, sql: String) throws {
+    init(db: HistoryWriteDB, sql: String) throws {
         self.db = db
         var ptr: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &ptr, nil) == SQLITE_OK, let ptr else { throw HistoryCollectionError.sqlite(String(cString: sqlite3_errmsg(db))) }
+        guard sqlite3_prepare_v2(db.handle, sql, -1, &ptr, nil) == SQLITE_OK, let ptr else { throw HistoryCollectionError.sqlite(String(cString: sqlite3_errmsg(db.handle))) }
         handle = ptr
     }
     deinit { sqlite3_finalize(handle) }
@@ -749,14 +826,14 @@ private final class HistoryStatement {
             case .blob(let data): status = data.withUnsafeBytes { sqlite3_bind_blob(handle, i, $0.baseAddress, Int32($0.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
             case .null: status = sqlite3_bind_null(handle, i)
             }
-            guard status == SQLITE_OK else { throw HistoryCollectionError.sqlite(String(cString: sqlite3_errmsg(db))) }
+            guard status == SQLITE_OK else { throw HistoryCollectionError.sqlite(String(cString: sqlite3_errmsg(db.handle))) }
         }
     }
     func step() throws -> Bool {
         let result = sqlite3_step(handle)
         if result == SQLITE_ROW { return true }
         if result == SQLITE_DONE { return false }
-        throw HistoryCollectionError.sqlite(String(cString: sqlite3_errmsg(db)))
+        throw HistoryCollectionError.sqlite(String(cString: sqlite3_errmsg(db.handle)))
     }
     func run(_ values: [HistorySQLValue]) throws { try bind(values); guard try !step() else { throw HistoryCollectionError.incompatibleDatabase } }
     func text(_ i: Int32) -> String? {

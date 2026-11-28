@@ -190,6 +190,13 @@ public struct CloudDeliveryCoordinator: Codable, Equatable, Sendable {
         plans.removeAll { $0.profileID == profile }
     }
 
+    mutating func discardUnappliedSafariRelays(_ ids: Set<String>, profile: String) {
+        deliveries.removeAll {
+            $0.profileID == profile && $0.provider == .safari && $0.kind == "relay"
+                && $0.localAppliedAt == nil && ids.contains($0.id)
+        }
+    }
+
     public mutating func rebind(provider: CloudProvider, profileID: String) {
         let key = scope(provider, profileID)
         let previous = bindings[key]
@@ -473,26 +480,33 @@ public struct CloudDeliveryCoordinator: Codable, Equatable, Sendable {
             lastLocalDeliveryAt: records.lazy.filter { !$0.suppressed }.compactMap(\.localAppliedAt).max())
     }
 
-    public func diagnostics(profileID: String?, plan: CloudRepairPlan? = nil, afterID: String? = nil) -> CloudDiagnostics {
+    public func diagnostics(profileID: String?, plan: CloudRepairPlan? = nil, afterID: String? = nil) throws -> CloudDiagnostics {
         let records = deliveries.filter { $0.profileID == profileID && isCurrent($0) }.sorted {
             $0.queuedAt == $1.queuedAt ? $0.id > $1.id : $0.queuedAt > $1.queuedAt
         }
         let offset = afterID.flatMap { id in records.firstIndex { $0.id == id } }.map { $0 + 1 } ?? 0
-        let page = Array(records.dropFirst(offset).prefix(32)).map { entry in
+        var page = records.dropFirst(offset).prefix(32).map { entry in
             var visible = entry
             visible.title = nil
             return visible
         }
-        return CloudDiagnostics(summary: summary(profileID: profileID),
-            deliveries: page, totalDeliveries: records.count, plan: plan,
-            nextDeliveryID: offset + page.count < records.count ? page.last?.id : nil, safariAssist: safariAssist)
+        let totals = summary(profileID: profileID)
+        while true {
+            let result = CloudDiagnostics(summary: totals, deliveries: page, totalDeliveries: records.count, plan: plan,
+                nextDeliveryID: offset + page.count < records.count ? page.last?.id : nil, safariAssist: safariAssist)
+            if try JSONEncoder().encode(result).count <= localIPCMaximumFrameSize { return result }
+            guard page.count > 1 || (page.count == 1 && plan != nil) else {
+                throw TypedError(code: "EVENT_EXCEEDS_TRANSPORT_LIMIT")
+            }
+            page.removeLast(max(1, page.count / 2))
+        }
     }
 
     public mutating func maintenance(now: Date) { prune(now: now) }
 
     private mutating func prune(now: Date) {
         let removed = deliveries.filter { ($0.localAppliedAt != nil || $0.suppressed)
-            && now.timeIntervalSince($0.queuedAt) > Self.retention }
+            && now.timeIntervalSince($0.localAppliedAt ?? $0.queuedAt) > Self.retention }
         expiredUnverified += removed.filter { $0.remoteState != "seen" }.count
         let ids = Set(removed.map(\.id))
         deliveries.removeAll { ids.contains($0.id) }

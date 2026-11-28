@@ -24,9 +24,28 @@ enum HistorySourceSnapshotTests {
             _ = try HistorySourceReader.read(path: fixture.url.path, browser: .chromium)
             throw IntegrationFailure.assertion("failed read must not return an empty snapshot")
         } catch is HistorySourceReadError { }
+        try readsCommittedSnapshotDuringWALCheckpoint()
         try readsClosedWALWithoutSourceWrites()
         try excludesOnlyDedicatedProductURLs()
         try readsAnExclusivelyLockedChromiumSource()
+    }
+
+    static func readsCommittedSnapshotDuringWALCheckpoint() throws {
+        let source = try HistoryFixture()
+        try source.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")
+        try source.insertSafariVisit(url: "https://checkpoint.example/one")
+        try source.insertSafariVisit(url: "https://checkpoint.example/two")
+        var ids: [Int64] = []
+        try HistorySourceReader.scan(path: source.url.path, browser: .safari, batchSize: 1, onStart: { _, _ in }, onBatch: { batch in
+            ids += batch.map(\.id)
+            if ids.count == 1 {
+                try source.insertSafariVisit(url: "https://checkpoint.example/three")
+                try source.exec("PRAGMA wal_checkpoint(PASSIVE)")
+            }
+        })
+        try expect(ids.sorted(), [1, 2], "checkpoint preserves the active source snapshot")
+        let next = try HistorySourceReader.read(path: source.url.path, browser: .safari)
+        try expect(next.visits.map(\.id).sorted(), [1, 2, 3], "next source scan sees the concurrent commit")
     }
 
     static func runExclusiveWriter(path: String) throws {

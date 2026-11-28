@@ -28,7 +28,7 @@ enum AgentProcessTests {
             if let owner { process.arguments = ["--menu-pid", "\(owner)"] }
             var env = ProcessInfo.processInfo.environment
             env["SAFARI_SYNC_STATE_DIR"] = directory.path
-            env["SAFARI_SYNC_HISTORY_PATH"] = historyPath ?? fixture.url.path
+            env["SAFARI_SYNC_HISTORY_PATH"] = historyPath ?? safari.appendingPathComponent("History.db").path
             env["SAFARI_SYNC_SOCKET_PATH"] = socket
             env["SAFARI_SYNC_SYNTHETIC_TEST"] = "1"
             process.environment = env
@@ -172,6 +172,16 @@ enum AgentProcessTests {
         let page = try object(browser("pull", confirmed))
         try expect((page["events"] as? [[String: Any]])?.first?["url"] as? String, "https://synthetic-new.example/", "only newly collected Safari visit delivered")
         try expect(try fixture.scalarInt("SELECT count(*) FROM history_items WHERE url='https://synthetic-other.example/'"), 1, "confirmed Chromium candidate delivered to Safari")
+        let safariLink = safari.appendingPathComponent("History.db")
+        try FileManager.default.removeItem(at: safariLink)
+        try expect(try object(browser("pull", fields))["code"] as? String, AgentIssueCode.safariAccessUnavailable,
+                   "temporarily unavailable Safari history stops delivery")
+        try FileManager.default.createSymbolicLink(at: safariLink, withDestinationURL: fixture.url)
+        let retried = try object(browser("pull", fields))
+        let pendingID = (page["events"] as? [[String: Any]])?.first?["eventId"] as? String
+        guard let pendingID else { throw IntegrationFailure.assertion("missing queued visit") }
+        try expect((retried["events"] as? [[String: Any]])?.first?["eventId"] as? String, pendingID,
+                   "restoring the same Safari database resumes the original delivery on the next pull")
         let fastTime = Date().timeIntervalSince1970 * 1000
         let fastURL = "https://synthetic-fast.example/"
         let report: [String:Any] = ["revision":revision, "visits":[["visitId":"9", "visitTime":fastTime, "url":fastURL]]]
@@ -195,10 +205,17 @@ enum AgentProcessTests {
         let blockedInspection = try JSONDecoder().decode(SafariCursorInspection.self, from: command(MenuCommand(operation: "inspectSafariCursor")))
         try expect(blockedInspection.identityMatches, false, "blocked Agent reports replaced identity")
         try expect(blockedInspection.anchorState, "matches", "Agent preserves the old anchor")
+        _ = try command(MenuCommand(operation: "setSyncEnabled", result: "disable"))
+        let rejected = try object(command(MenuCommand(operation: "setSyncEnabled", result: "enable")))
+        try expect(rejected["code"] as? String, "SAFARI_CURSOR_CHANGED", "replaced Safari history requires confirmation")
+        try expect(try menuStatus().sync?.issueCode, AgentIssueCode.historyIdentityChanged, "menu offers cursor recovery")
+        let resumed = try object(command(MenuCommand(operation: RecoveryCommandPolicy.resetSafariCursor)))
+        try expect(resumed["state"] as? String, "READY", "menu resumes from the replacement history")
+        try expect(try menuStatus().sync?.enabled, true, "confirmed recovery completes the requested enable")
         try stop(process)
 
-        let sealedStateURL = directory.appendingPathComponent("state.sealed")
-        let stateBeforeUnavailable = try Data(contentsOf: sealedStateURL)
+        let stateURL = directory.appendingPathComponent("state.json")
+        let stateBeforeUnavailable = try Data(contentsOf: stateURL)
         let viewingDirectory = directory.appendingPathComponent("Viewing")
         let backupDirectory = directory.appendingPathComponent("Viewing.backup")
         try FileManager.default.moveItem(at: viewingDirectory, to: backupDirectory)
@@ -209,17 +226,17 @@ enum AgentProcessTests {
         try expect(unavailable.sync?.issueCode, AgentIssueCode.collectionUnavailable, "collection failure blocks delivery")
         try expect(unavailable.sync?.enabled, false, "sync cannot route while collection data is unavailable")
         try expect(unavailable.sync?.syncRequested, true, "collection failure leaves the saved sync intent on")
-        try expect(try Data(contentsOf: sealedStateURL), stateBeforeUnavailable, "startup does not rewrite the saved sync state")
+        try expect(try Data(contentsOf: stateURL), stateBeforeUnavailable, "startup does not rewrite the saved sync state")
         try expect(try object(browser("pull", fields))["code"] as? String, "COLLECTION_UNAVAILABLE", "unavailable collection cannot dispatch browser delivery")
         try stop(process)
 
-        let sealedBackupURL = directory.appendingPathComponent("state.backup")
-        try FileManager.default.moveItem(at: sealedStateURL, to: sealedBackupURL)
+        let backupStateURL = directory.appendingPathComponent("state.backup")
+        try FileManager.default.moveItem(at: stateURL, to: backupStateURL)
         process = try start()
-        try expect(try waitForSyncStatus().sync?.syncRequested == nil, true, "missing collection and sealed state leave intent unknown")
-        try expect(FileManager.default.fileExists(atPath: sealedStateURL.path), false, "failed startup does not create a preference")
+        try expect(try waitForSyncStatus().sync?.syncRequested == nil, true, "missing collection and sync state leave intent unknown")
+        try expect(FileManager.default.fileExists(atPath: stateURL.path), false, "failed startup does not create a preference")
         try stop(process)
-        try FileManager.default.moveItem(at: sealedBackupURL, to: sealedStateURL)
+        try FileManager.default.moveItem(at: backupStateURL, to: stateURL)
 
         try FileManager.default.removeItem(at: viewingDirectory)
         try FileManager.default.moveItem(at: backupDirectory, to: viewingDirectory)
@@ -299,6 +316,24 @@ enum AgentProcessTests {
         try expect(switchedRows?.first(where: { $0["id"] as? String == "safari:default" })?["count"] as? Int, 100000, "switch preserves Safari rows")
         try expect(try object(browser("pull", fields))["code"] as? String, "PAIR_NOT_CONNECTED", "old extension cannot fetch retained or new deliveries")
         try expect(try chromium.scalarInt("SELECT count(*) FROM visits"), 2, "switch preserves native Chromium history")
+        try stop(process)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: stateURL.path)
+        process = try start()
+        try expect(try waitForSyncStatus().sync?.issueCode, AgentIssueCode.stateStorageUnavailable, "unsafe access permissions require repairing storage")
+        try expect(try object(command(MenuCommand(operation: RecoveryCommandPolicy.resetAgentState)))["code"] as? String,
+                   "RECOVERY_NOT_ALLOWED", "storage errors cannot discard pending work")
+        try stop(process)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stateURL.path)
+        let oldRevision = (switched["pair"] as? [String: Any])?["revision"] as? String
+        try Data("interrupted fixture".utf8).write(to: stateURL)
+        process = try start()
+        try expect(try waitForSyncStatus().sync?.issueCode, AgentIssueCode.stateUnreadable, "damaged state offers recovery on startup")
+        let reset = try object(command(MenuCommand(operation: RecoveryCommandPolicy.resetAgentState)))
+        try expect(reset["state"] as? String, "READY", "menu resets unreadable state after restart")
+        let recoveredMenu = try menuStatus()
+        try expect(recoveredMenu.sync?.syncRequested, false, "reset waits for explicit sync opt-in")
+        try expect(recoveredMenu.collection?.pair?.source, "chrome:Profile 1", "reset retains the selected collection profile")
+        try expect(recoveredMenu.collection?.pair?.revision == oldRevision, false, "extension drops delivery evidence from the unreadable state")
         try stop(process)
         if let viewer = ProcessInfo.processInfo.environment["HISTORY_TEST_VIEWER"] {
             try viewerExitsWhenOwnerClosesPipe(viewer, directory: directory)

@@ -275,11 +275,10 @@ final class CloudDiagnosticsWindow: NSWindowController, NSTableViewDataSource, N
             let data = try file.read(upToCount: 32 * 1024 * 1024 + 1) ?? Data()
             var diagnostics = try await self.perform(self.command("cloudStatus"))
             var ownedURLs = Set(diagnostics.deliveries.filter { $0.provider == .safari }.map { $0.url.absoluteString })
-            var pages = 1
-            while let cursor = diagnostics.nextDeliveryID, pages < 128 {
+            var seenCursors = Set<String>()
+            while let cursor = diagnostics.nextDeliveryID, seenCursors.insert(cursor).inserted {
                 diagnostics = try await self.perform(self.command("cloudStatus", deliveryID: cursor))
                 ownedURLs.formUnion(diagnostics.deliveries.filter { $0.provider == .safari }.map { $0.url.absoluteString })
-                pages += 1
             }
             let urlsToCompare = ownedURLs
             let snapshots = try await Task.detached(priority: .userInitiated) {

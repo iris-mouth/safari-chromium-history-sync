@@ -8,6 +8,7 @@ enum HistoryCollectionTests {
     static func run() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("history-collection-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
+        try pollingReleasesDatabaseFiles(dir: dir)
         let dbURL = dir.appendingPathComponent("history.sqlite")
         let safari = try HistoryFixture()
         let chrome = try HistoryFixture()
@@ -104,11 +105,76 @@ enum HistoryCollectionTests {
         try expect(Array(HistorySearch.normalize("ｶﾞｯｺｳ").unicodeScalars.map(\.value)), Array(HistorySearch.normalize("がっこう").unicodeScalars.map(\.value)), "voiced kana normalization must match at the scalar level")
         try expect(Array(HistorySearch.normalize("ǰ").unicodeScalars.map(\.value)), [0x6a, 0x30c], "casefold retains decomposed Unicode result")
         try collectsLockedExtensionVisits(dir: dir)
+        try removingLastVisitPreservesOtherDeliveries(dir: dir)
         try firstImportCanBeReadBeforeCompletion(dir: dir)
+        try scheduledScans(dir: dir)
         try localIcons(dir: dir)
         try collectionDoesNotChangeSyncCursor(dir: dir)
         try searchIndexPreservesLiteralSemantics(dir: dir)
         try viewerOriginChangesRemainExcluded(dir: dir)
+    }
+
+    static func pollingReleasesDatabaseFiles(dir: URL) throws {
+        let target = dir.appendingPathComponent("polling.sqlite")
+        do {
+            let collector = try HistoryCollector(databaseURL: target)
+            for _ in 0..<8 {
+                _ = try collector.overview()
+                _ = try collector.candidates()
+            }
+        }
+        var database = stat()
+        guard stat(target.path, &database) == 0 else { throw IntegrationFailure.assertion("polling database missing") }
+        let descriptors = try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").compactMap(Int32.init)
+        let openFiles = descriptors.filter { fd in
+            var file = stat()
+            return fstat(fd, &file) == 0 && file.st_dev == database.st_dev && file.st_ino == database.st_ino
+        }
+        try expect(openFiles.count, 0, "polling releases all collection database descriptors")
+    }
+
+    static func startRouting(_ collector: HistoryCollector, safari: HistoryFixture, edge: HistoryFixture) throws -> String {
+        try collector.configure([
+            HistoryCollectionSource(id:"safari:default", browser:.safari, browserType:"Safari", profileName:"Default", path:safari.url.path),
+            HistoryCollectionSource(id:"edge:Profile 1", browser:.chromium, browserType:"Edge", profileName:"Synthetic", path:edge.url.path)
+        ], pairEnabled:true)
+        try collector.collectAll()
+        guard let revision = try collector.pair()?.revision else { throw IntegrationFailure.assertion("missing pair") }
+        try collector.bind(profile:"edge:synthetic", revision:revision)
+        try collector.startRouting(true)
+        return revision
+    }
+
+    static func removingLastVisitPreservesOtherDeliveries(dir: URL) throws {
+        let safari = try HistoryFixture(), edge = try HistoryFixture()
+        let collector = try HistoryCollector(databaseURL: dir.appendingPathComponent("last-visit.sqlite"))
+        try edge.exec("CREATE TABLE urls(id INTEGER PRIMARY KEY,url TEXT,title TEXT); CREATE TABLE visits(id INTEGER PRIMARY KEY,url INTEGER,visit_time INTEGER)")
+        let revision = try startRouting(collector, safari: safari, edge: edge)
+        let time = Date().addingTimeInterval(1)
+        let chromiumTime = Int64(time.timeIntervalSince1970 * 1_000_000) + 11_644_473_600_000_000
+        try edge.exec("INSERT INTO urls VALUES(1,'https://keep.example/edge','Edge'); INSERT INTO visits VALUES(1,1,\(chromiumTime))")
+        try safari.insertSafariVisit(url: "https://last.example/safari")
+        try safari.exec("UPDATE history_visits SET visit_time=\(time.timeIntervalSinceReferenceDate)")
+        try collector.collectAll()
+        try expect(try collector.candidateCount(), 2, "each browser has a pending visit")
+        try safari.exec("DELETE FROM history_visits WHERE id=1")
+        try collector.collectAll()
+        try expect(try collector.candidates().map(\.browser), ["chromium"], "last Safari deletion preserves the Chromium delivery")
+        try safari.insertSafariVisit(url: "https://keep.example/safari")
+        try safari.exec("UPDATE history_visits SET visit_time=\(time.timeIntervalSinceReferenceDate)")
+        try edge.exec("DELETE FROM visits WHERE id=1")
+        try collector.collectAll()
+        try expect(try collector.candidates().map(\.browser), ["safari"], "last Chromium deletion preserves the Safari delivery")
+        try expect(try collector.pair()?.revision, revision, "deletions preserve the paired sources")
+
+        let replacement = try HistoryFixture()
+        var sources = try collector.sources()
+        let safariIndex = sources.firstIndex { $0.browser == .safari }!
+        sources[safariIndex].path = replacement.url.path
+        try collector.configure(sources)
+        try collector.collectAll()
+        try expect(try collector.pair()?.since, nil, "an empty replacement database still stops routing")
+        try expect(try collector.pair()?.revision != revision, true, "replacing a database still invalidates the pair")
     }
 
     static func collectsLockedExtensionVisits(dir: URL) throws {
@@ -119,15 +185,11 @@ enum HistoryCollectionTests {
         try edge.exec("CREATE TABLE urls(id INTEGER PRIMARY KEY,url TEXT,title TEXT); CREATE TABLE visits(id INTEGER PRIMARY KEY,url INTEGER,visit_time INTEGER)")
         let url = "https://pair-fixture.example/revisit"
         try edge.exec("INSERT INTO urls VALUES(1,'\(url)','Native title'); INSERT INTO visits VALUES(1,1,13300000000000001)")
-        try collector.configure([
-            HistoryCollectionSource(id:"safari:default", browser:.safari, browserType:"Safari", profileName:"Default", path:safari.url.path),
-            HistoryCollectionSource(id:"edge:Profile 1", browser:.chromium, browserType:"Edge", profileName:"Synthetic", path:edge.url.path)
-        ], pairEnabled:true)
-        try collector.collectAll()
-        guard let revision = try collector.pair()?.revision else { throw IntegrationFailure.assertion("missing pair") }
-        try collector.bind(profile:"edge:synthetic", revision:revision)
-        try collector.startRouting(true)
+        let revision = try startRouting(collector, safari: safari, edge: edge)
         let ms = ceil(Date().timeIntervalSince1970 * 1000) + 1
+        let viewerVisit = try JSONSerialization.data(withJSONObject: [["visitId": "8", "visitTime": ms, "url": "http://127.0.0.1:8766/?day=1"]])
+        try collector.collectReported(JSONDecoder().decode([ReportedVisit].self, from: viewerVisit), profile: "edge:synthetic", revision: revision)
+        try expect(try collector.candidateCount(), 0, "live collection excludes the local Viewer from delivery")
         let nativeTime = Int64(ms * 1000) + 11_644_473_600_000_000 + 437
         try edge.exec("BEGIN EXCLUSIVE; INSERT INTO visits VALUES(2,1,\(nativeTime))")
         let encoded = try JSONSerialization.data(withJSONObject:[["visitId":"2","visitTime":ms,"url":url]])
@@ -144,6 +206,15 @@ enum HistoryCollectionTests {
         try collector.collectAll()
         try expect(try count(database,"SELECT count(*) FROM visits"),0,"stale on-disk snapshot cannot resurrect notified removals")
         try expect(try collector.candidateCount(),0,"removal cancels pending delivery")
+        let liveOnly = try JSONSerialization.data(withJSONObject: [["visitId": "11", "visitTime": ms, "url": "https://pending.example/"]])
+        let previous = try collector.statuses().first { $0.id == "edge:Profile 1" }?.lastSuccess
+        try collector.collectReported(JSONDecoder().decode([ReportedVisit].self, from: liveOnly), profile: "edge:synthetic", revision: revision)
+        try collector.collectAll(reuseScansFor: .seconds(900))
+        let firstRetry = try collector.statuses().first { $0.id == "edge:Profile 1" }?.lastSuccess
+        try expect(firstRetry != previous, true, "extension-only visit invalidates its source scan")
+        try collector.collectAll(reuseScansFor: .seconds(900))
+        try expect(try collector.statuses().first { $0.id == "edge:Profile 1" }?.lastSuccess != firstRetry, true,
+                   "extension-only visit keeps reconciliation active during its grace period")
         try collector.bind(profile:"edge:reinstalled",revision:revision)
         guard let rebound = try collector.pair() else { throw IntegrationFailure.assertion("pair disappeared after reinstall") }
         try expect(rebound.since,nil,"reinstalled extension requires fresh opt-in")
@@ -237,7 +308,7 @@ enum HistoryCollectionTests {
         let fixture = try HistoryFixture()
         try fixture.insertSafariVisit(url: "https://before.example/")
         let store = SafariHistoryStore(databaseURL: fixture.url, ledgerURL: fixture.ledgerURL)
-        let agent = AgentService(history: store, stateURL: fixture.stateURL, secret: Data(repeating: 23, count: 32))
+        let agent = AgentService(history: store, stateURL: fixture.stateURL)
         _ = try agent.selectProfile("chrome:sync")
         let collector = try HistoryCollector(databaseURL: dir.appendingPathComponent("independent.sqlite"))
         try collector.configure([.init(id: "safari", browser: .safari, browserType: "Safari", profileName: "Default", path: fixture.url.path)])
@@ -248,13 +319,36 @@ enum HistoryCollectionTests {
         let pull = try JSONSerialization.data(withJSONObject: ["version": 1, "operation": "pull", "stream": "safariToBrowser", "profileId": "chrome:sync"])
         let paused = try JSONSerialization.jsonObject(with: agent.browserExchange(pull)) as! [String: Any]
         try expect(paused["code"] as? String, "SYNC_PAUSED", "sync can be paused independently")
-        let restarted = AgentService(history: store, stateURL: fixture.stateURL, secret: Data(repeating: 23, count: 32))
+        let restarted = AgentService(history: store, stateURL: fixture.stateURL)
         try expect(try restarted.status().enabled, false, "sync pause persists across restart")
         try restarted.setSyncEnabled(true)
         let page = try JSONSerialization.jsonObject(with: restarted.browserExchange(pull)) as! [String: Any]
         let events = page["events"] as? [[String: Any]] ?? []
         try expect(events.count, 1, "collection never rewinds the sync cursor")
         try expect(events.first?["url"] as? String, "https://after.example/", "only post-baseline sync event delivered")
+    }
+
+    static func scheduledScans(dir: URL) throws {
+        let source = try HistoryFixture()
+        try source.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")
+        try source.insertSafariVisit(url: "https://scheduled.example/")
+        let linkedSource = dir.appendingPathComponent("linked-history")
+        try FileManager.default.createSymbolicLink(at: linkedSource, withDestinationURL: source.url)
+        let collector = try HistoryCollector(databaseURL: dir.appendingPathComponent("scheduled/history.sqlite"))
+        try collector.configure([.init(id: "safari", browser: .safari, browserType: "Safari", profileName: "Default", path: linkedSource.path)])
+        try collector.collectAll()
+        let initial = try collector.statuses()[0].lastSuccess
+        try collector.collectAll(reuseScansFor: .seconds(900))
+        try expect(try collector.statuses()[0].lastSuccess, initial, "unchanged source retains its last full scan")
+        try source.exec("DELETE FROM history_visits")
+        try collector.collectAll(reuseScansFor: .seconds(900))
+        let changed = try collector.statuses()[0]
+        try expect(changed.count, 0, "WAL deletion reaches the viewer on the next tick")
+        try collector.collectAll(reuseScansFor: .nanoseconds(1))
+        let expired = try collector.statuses()[0].lastSuccess
+        try expect(expired != changed.lastSuccess, true, "periodic reconciliation scans unchanged data after expiry")
+        try collector.collectAll()
+        try expect(try collector.statuses()[0].lastSuccess != expired, true, "manual collection scans unchanged data immediately")
     }
 
     static func localIcons(dir: URL) throws {
@@ -275,6 +369,9 @@ enum HistoryCollectionTests {
         try collector.collectAll()
         let page = try HistoryReader(databasePath: target.path).page(scope: .all)
         try expect(page.icons["icons.example"]?.hasPrefix("data:image/png;base64,"), true, "local Chromium icon exposed")
+        guard sqlite3_exec(iconDB, "DELETE FROM favicon_bitmaps", nil, nil, nil) == SQLITE_OK else { throw IntegrationFailure.assertion("delete icon") }
+        try collector.collectAll(reuseScansFor: .seconds(900))
+        try expect(try count(target, "SELECT count(*) FROM icons"), 0, "icon-only changes reach the viewer")
         try collector.configure([])
         try expect(try count(target, "SELECT count(*) FROM icons"), 0, "deselection removes source icons")
     }

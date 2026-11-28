@@ -214,7 +214,7 @@ private actor ReadinessInbox {
                 now: now, generation: Int64(index + 40), databaseIdentity: "preview")
         }
         cloud.setSafariAssist(enabled: true, now: now)
-        let diagnostics = cloud.diagnostics(profileID: "edge:preview")
+        let diagnostics = try cloud.diagnostics(profileID: "edge:preview")
         var diagnosticRequests: [String] = []
         let detailed = CloudDiagnosticsWindow(profileID: "edge:preview") { command in
             diagnosticRequests.append(command.operation)

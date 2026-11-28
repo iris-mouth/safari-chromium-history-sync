@@ -1,11 +1,22 @@
 import CSQLite
-import CryptoKit
 import Foundation
 import SafariSyncCore
 
 enum ReviewRegressionTests {
     static func run() throws {
         let cases: [(String, () throws -> Void)] = [
+            ("distinct same-time visits retain their own Safari receipts", DeliveryQueueTests.repeatedSafariDeliveries),
+            ("an unreadable Safari visit table cannot establish or advance a cursor", DeliveryQueueTests.reportsUnreadableVisits),
+            ("a future ACK cannot consume present or future visits", DeliveryQueueTests.rejectsFutureACK),
+            ("a full journal leaves the reserved prefix available", DeliveryQueueTests.fullJournalReturnsPartialPage),
+            ("an oversized visit leaves later deliveries available", DeliveryQueueTests.skipsOversizedVisits),
+            ("source deletions preserve chronological delivery order", DeliveryQueueTests.revalidatesOutboxInOrder),
+            ("source revalidation preserves Unicode web addresses", DeliveryQueueTests.revalidatesUnicodeURLs),
+            ("ACKs preserve collected visits omitted from earlier pages", DeliveryQueueTests.rejectsSkippedCollectedACK),
+            ("batched ACKs require a separate browser visit per delivery", DeliveryQueueTests.batchACKRequiresDistinctBrowserVisits),
+            ("an interrupted batch reconciles removed Chromium sources", DeliveryQueueTests.recoversRemovedSources),
+            ("a Chromium-only backlog requests another page", DeliveryQueueTests.drainsChromiumBacklog),
+            ("an unresolved URL does not delay unrelated visits in either direction", DeliveryQueueTests.unrelatedVisitsBypassRecovery),
             ("queued Safari writes reject a replaced database and invalid anchors", rejectsChangedHistoryBeforeQueuedWrites),
             ("legacy pending ACKs migrate without weakening tracked receipts", drainsLegacyPendingAcknowledgements),
             ("resolved backlog resets retry delay before another poll", resetsResolvedBacklogBeforeNewWork),
@@ -19,11 +30,9 @@ enum ReviewRegressionTests {
     }
 
     private static func rewriteState(_ fixture: HistoryFixture, _ edit: (inout [String: Any]) throws -> Void) throws {
-        let key = SymmetricKey(data: SHA256.hash(data: CloudDeliveryTests.secret + Data("agent-state-v1".utf8)))
-        let box = try AES.GCM.SealedBox(combined: Data(contentsOf: fixture.stateURL))
-        var state = try JSONSerialization.jsonObject(with: AES.GCM.open(box, using: key)) as! [String: Any]
+        var state = try JSONSerialization.jsonObject(with: Data(contentsOf: fixture.stateURL)) as! [String: Any]
         try edit(&state)
-        try AES.GCM.seal(JSONSerialization.data(withJSONObject: state), using: key).combined!.write(to: fixture.stateURL)
+        try JSONSerialization.data(withJSONObject: state).write(to: fixture.stateURL)
     }
 
     private static func visitCount(_ url: URL) throws -> Int64 {
@@ -135,7 +144,7 @@ enum ReviewRegressionTests {
         let now = start.addingTimeInterval(4720)
         let batch = cloud.safariBatch(profileID: profile, now: now)
         _ = cloud.reconcileSafari(batch: batch, snapshot: snapshot, now: now, isRunning: true)
-        let assist = cloud.diagnostics(profileID: profile).safariAssist!
+        let assist = try cloud.diagnostics(profileID: profile).safariAssist!
         try expect(assist.attemptsWithoutProgress, 0, "resolved backlog clears stalled attempt count")
         try expect(assist.nextAttemptAt, start.addingTimeInterval(4910), "new backlog uses five-minute floor")
         try expect(cloud.reserveSafariAssist(batch: batch, now: now, isRunning: true), nil, "never bypass floor")

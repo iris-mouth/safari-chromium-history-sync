@@ -12,8 +12,11 @@ enum CloudDeliveryTests {
         try recoversWriteAheadIntentWithoutDuplicatingSafari()
         try scopesAndDeduplicatesRepairPlans()
         try suppressesRemovedVisits()
+        try cancelsRemovedLongURL()
         try comparesOnlyPositiveReceiverEvidence()
         try boundsSchedulingAndRetention()
+        try retainsReceiptsAfterExtendedDeliveryDelays()
+        try readsDiagnosticsFromReadOnlyStorage()
         try migratesVersionTwoWithoutInventingEvidence()
         try browserReplayAndDelayedRemovalRespectNewAttempts()
         try filtersAndBoundsFullReceiverExports()
@@ -29,7 +32,7 @@ enum CloudDeliveryTests {
 
     static func service(_ fixture: HistoryFixture) -> AgentService {
         AgentService(history: SafariHistoryStore(databaseURL: fixture.url, ledgerURL: fixture.ledgerURL),
-            stateURL: fixture.stateURL, secret: secret)
+            stateURL: fixture.stateURL)
     }
 
     static func exchange(_ service: AgentService, _ fields: [String: Any]) throws -> [String: Any] {
@@ -311,9 +314,7 @@ enum CloudDeliveryTests {
         _ = try first.selectProfile(profile)
         try publish(first)
         let original = try diagnostics(first).deliveries[0]
-        let key = SymmetricKey(data: SHA256.hash(data: secret + Data("agent-state-v1".utf8)))
-        let box = try AES.GCM.SealedBox(combined: Data(contentsOf: fixture.stateURL))
-        var state = try JSONSerialization.jsonObject(with: AES.GCM.open(box, using: key)) as! [String: Any]
+        var state = try JSONSerialization.jsonObject(with: Data(contentsOf: fixture.stateURL)) as! [String: Any]
         var cloud = state["cloud"] as! [String: Any]
         var entries = cloud["deliveries"] as! [[String: Any]]
         for key in ["localAppliedAt", "destinationVisitID", "destinationTime", "databaseIdentity", "generation"] {
@@ -322,7 +323,7 @@ enum CloudDeliveryTests {
         cloud["deliveries"] = entries
         state["cloud"] = cloud
         state["deliveredSafariVisitIDs"] = []
-        try AES.GCM.seal(JSONSerialization.data(withJSONObject: state), using: key).combined!.write(to: fixture.stateURL)
+        try JSONSerialization.data(withJSONObject: state).write(to: fixture.stateURL)
         let restarted = service(fixture)
         try restarted.pollCloud(now: Date().addingTimeInterval(120), safariIsRunning: true) { false }
         try expect(try fixture.scalarInt("SELECT COUNT(*) FROM history_visits"), 1, "ledger prevents crash duplication")
@@ -374,6 +375,21 @@ enum CloudDeliveryTests {
         try expect(try fixture.scalarInt("SELECT COUNT(*) FROM history_visits"), 0, "no resurrection")
     }
 
+    static func cancelsRemovedLongURL() throws {
+        let fixture = try HistoryFixture()
+        let agent = service(fixture)
+        _ = try agent.selectProfile(profile)
+        let url = "https://example.com/long?q=" + String(repeating: "a", count: 9_000)
+        try fixture.insertSafariVisit(url: url)
+        let pull = ["operation": "pull", "stream": "safariToBrowser"]
+        let page = try exchange(agent, pull)
+        try expect((page["events"] as? [[String: Any]])?.count, 1, "long URL is deliverable")
+        let reply = try exchange(agent, ["operation": "cloudRemoval", "removedURLs": [url],
+            "removedAt": Date().timeIntervalSince1970 * 1000])
+        try expect(reply["status"] as? String, "REMOVAL_RECORDED", "removal accepts a URL that the Agent dispatched")
+        try expect((try exchange(agent, pull)["events"] as? [[String: Any]])?.count, 0, "removed long URL stays cancelled")
+    }
+
     static func comparesOnlyPositiveReceiverEvidence() throws {
         var coordinator = CloudDeliveryCoordinator()
         let now = Date(timeIntervalSince1970: 1_800_000_000)
@@ -416,13 +432,45 @@ enum CloudDeliveryTests {
         try expect(coordinator.summary(profileID: profile).remoteSeen, 0, "expiry creates no arrival evidence")
     }
 
+    static func retainsReceiptsAfterExtendedDeliveryDelays() throws {
+        var coordinator = CloudDeliveryCoordinator()
+        let queued = Date()
+        let received = queued.addingTimeInterval(CloudDeliveryCoordinator.retention + 1)
+        try coordinator.reserve(id: "late", profileID: profile, provider: .safari,
+            url: URL(string: "https://example.com/late")!, now: queued)
+        try coordinator.recordLocalDelivery(id: "late", visitID: "1", time: received, now: received,
+            generation: 1, databaseIdentity: "fixture")
+        coordinator.maintenance(now: received.addingTimeInterval(16))
+        try expect(coordinator.safariBatch(profileID: profile, now: received.addingTimeInterval(16)).map(\.id),
+                   ["late"], "an offline delivery can be checked after it finally arrives")
+        coordinator.maintenance(now: received.addingTimeInterval(CloudDeliveryCoordinator.retention + 1))
+        try expect(coordinator.summary(profileID: profile).expiredUnverified, 1, "retention still expires an old receipt")
+    }
+
+    static func readsDiagnosticsFromReadOnlyStorage() throws {
+        let fixture = try HistoryFixture()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let agent = AgentService(history: SafariHistoryStore(databaseURL: fixture.url, ledgerURL: fixture.ledgerURL),
+            stateURL: directory.appendingPathComponent("state.json"))
+        _ = try agent.selectProfile(profile)
+        try publish(agent)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        try expect(try diagnostics(agent).totalDeliveries, 1, "reading the delivery journal needs no write access")
+    }
+
     static func migratesVersionTwoWithoutInventingEvidence() throws {
         let fixture = try HistoryFixture()
         let key = SymmetricKey(data: SHA256.hash(data: secret + Data("agent-state-v1".utf8)))
         let legacy = try JSONSerialization.data(withJSONObject: ["schemaVersion": 2,
             "activeProfileID": profile, "enabled": true])
-        try AES.GCM.seal(legacy, using: key).combined!.write(to: fixture.stateURL)
+        try AES.GCM.seal(legacy, using: key).combined!.write(to: fixture.legacyStateURL)
         let agent = service(fixture)
+        try agent.migrateLegacyState { secret }
         try expect(try agent.status().activeProfileID, profile, "v2 profile survives migration")
         try expect(try agent.status().cloud?.monitored, 0, "migration starts at a cloud monitoring baseline")
         _ = try agent.selectProfile(profile)
@@ -494,15 +542,20 @@ enum CloudDeliveryTests {
         var coordinator = CloudDeliveryCoordinator()
         let now = Date()
         for index in 0..<50 {
-            let url = URL(string: "https://example.com/\(index)/" + String(repeating: "/", count: 7800))!
+            let url = URL(string: "https://example.com/\(index)/" + String(repeating: "/", count: 24_000))!
             try coordinator.reserve(id: "large-\(index)", profileID: profile, provider: .browser,
                 url: url, now: now.addingTimeInterval(Double(index)))
         }
-        let first = coordinator.diagnostics(profileID: profile)
-        try expect(try JSONEncoder().encode(first).count < 1_048_576, true, "diagnostics fit IPC with escaped long URLs")
-        let second = coordinator.diagnostics(profileID: profile, afterID: first.nextDeliveryID!)
-        try expect(Set(first.deliveries.map(\.id)).isDisjoint(with: Set(second.deliveries.map(\.id))), true, "diagnostic pages do not repeat")
-        try expect(first.deliveries.count + second.deliveries.count, 50, "paging covers the journal")
+        var cursor: String?
+        var received: [String] = []
+        repeat {
+            let page = try coordinator.diagnostics(profileID: profile, afterID: cursor)
+            try expect(try JSONEncoder().encode(page).count <= 1_048_576, true, "diagnostics fit IPC with escaped long URLs")
+            received.append(contentsOf: page.deliveries.map(\.id))
+            cursor = page.nextDeliveryID
+        } while cursor != nil && received.count < 50
+        try expect(received, (0..<50).reversed().map { "large-\($0)" }, "diagnostic pages cover every delivery exactly once")
+        try expect(cursor == nil, true, "last diagnostic page ends the scan")
         for index in 50..<CloudDeliveryCoordinator.capacity {
             try coordinator.reserve(id: "queued-\(index)", profileID: profile, provider: .browser,
                 url: URL(string: "https://example.com/queued")!, now: now)
