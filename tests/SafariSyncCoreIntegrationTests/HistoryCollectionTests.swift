@@ -8,6 +8,7 @@ enum HistoryCollectionTests {
     static func run() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("history-collection-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
+        try pollingReleasesDatabaseFiles(dir: dir)
         let dbURL = dir.appendingPathComponent("history.sqlite")
         let safari = try HistoryFixture()
         let chrome = try HistoryFixture()
@@ -104,12 +105,76 @@ enum HistoryCollectionTests {
         try expect(Array(HistorySearch.normalize("ｶﾞｯｺｳ").unicodeScalars.map(\.value)), Array(HistorySearch.normalize("がっこう").unicodeScalars.map(\.value)), "voiced kana normalization must match at the scalar level")
         try expect(Array(HistorySearch.normalize("ǰ").unicodeScalars.map(\.value)), [0x6a, 0x30c], "casefold retains decomposed Unicode result")
         try collectsLockedExtensionVisits(dir: dir)
+        try removingLastVisitPreservesOtherDeliveries(dir: dir)
         try firstImportCanBeReadBeforeCompletion(dir: dir)
         try scheduledScans(dir: dir)
         try localIcons(dir: dir)
         try collectionDoesNotChangeSyncCursor(dir: dir)
         try searchIndexPreservesLiteralSemantics(dir: dir)
         try viewerOriginChangesRemainExcluded(dir: dir)
+    }
+
+    static func pollingReleasesDatabaseFiles(dir: URL) throws {
+        let target = dir.appendingPathComponent("polling.sqlite")
+        do {
+            let collector = try HistoryCollector(databaseURL: target)
+            for _ in 0..<8 {
+                _ = try collector.overview()
+                _ = try collector.candidates()
+            }
+        }
+        var database = stat()
+        guard stat(target.path, &database) == 0 else { throw IntegrationFailure.assertion("polling database missing") }
+        let descriptors = try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").compactMap(Int32.init)
+        let openFiles = descriptors.filter { fd in
+            var file = stat()
+            return fstat(fd, &file) == 0 && file.st_dev == database.st_dev && file.st_ino == database.st_ino
+        }
+        try expect(openFiles.count, 0, "polling releases all collection database descriptors")
+    }
+
+    static func startRouting(_ collector: HistoryCollector, safari: HistoryFixture, edge: HistoryFixture) throws -> String {
+        try collector.configure([
+            HistoryCollectionSource(id:"safari:default", browser:.safari, browserType:"Safari", profileName:"Default", path:safari.url.path),
+            HistoryCollectionSource(id:"edge:Profile 1", browser:.chromium, browserType:"Edge", profileName:"Synthetic", path:edge.url.path)
+        ], pairEnabled:true)
+        try collector.collectAll()
+        guard let revision = try collector.pair()?.revision else { throw IntegrationFailure.assertion("missing pair") }
+        try collector.bind(profile:"edge:synthetic", revision:revision)
+        try collector.startRouting(true)
+        return revision
+    }
+
+    static func removingLastVisitPreservesOtherDeliveries(dir: URL) throws {
+        let safari = try HistoryFixture(), edge = try HistoryFixture()
+        let collector = try HistoryCollector(databaseURL: dir.appendingPathComponent("last-visit.sqlite"))
+        try edge.exec("CREATE TABLE urls(id INTEGER PRIMARY KEY,url TEXT,title TEXT); CREATE TABLE visits(id INTEGER PRIMARY KEY,url INTEGER,visit_time INTEGER)")
+        let revision = try startRouting(collector, safari: safari, edge: edge)
+        let time = Date().addingTimeInterval(1)
+        let chromiumTime = Int64(time.timeIntervalSince1970 * 1_000_000) + 11_644_473_600_000_000
+        try edge.exec("INSERT INTO urls VALUES(1,'https://keep.example/edge','Edge'); INSERT INTO visits VALUES(1,1,\(chromiumTime))")
+        try safari.insertSafariVisit(url: "https://last.example/safari")
+        try safari.exec("UPDATE history_visits SET visit_time=\(time.timeIntervalSinceReferenceDate)")
+        try collector.collectAll()
+        try expect(try collector.candidateCount(), 2, "each browser has a pending visit")
+        try safari.exec("DELETE FROM history_visits WHERE id=1")
+        try collector.collectAll()
+        try expect(try collector.candidates().map(\.browser), ["chromium"], "last Safari deletion preserves the Chromium delivery")
+        try safari.insertSafariVisit(url: "https://keep.example/safari")
+        try safari.exec("UPDATE history_visits SET visit_time=\(time.timeIntervalSinceReferenceDate)")
+        try edge.exec("DELETE FROM visits WHERE id=1")
+        try collector.collectAll()
+        try expect(try collector.candidates().map(\.browser), ["safari"], "last Chromium deletion preserves the Safari delivery")
+        try expect(try collector.pair()?.revision, revision, "deletions preserve the paired sources")
+
+        let replacement = try HistoryFixture()
+        var sources = try collector.sources()
+        let safariIndex = sources.firstIndex { $0.browser == .safari }!
+        sources[safariIndex].path = replacement.url.path
+        try collector.configure(sources)
+        try collector.collectAll()
+        try expect(try collector.pair()?.since, nil, "an empty replacement database still stops routing")
+        try expect(try collector.pair()?.revision != revision, true, "replacing a database still invalidates the pair")
     }
 
     static func collectsLockedExtensionVisits(dir: URL) throws {
@@ -120,15 +185,11 @@ enum HistoryCollectionTests {
         try edge.exec("CREATE TABLE urls(id INTEGER PRIMARY KEY,url TEXT,title TEXT); CREATE TABLE visits(id INTEGER PRIMARY KEY,url INTEGER,visit_time INTEGER)")
         let url = "https://pair-fixture.example/revisit"
         try edge.exec("INSERT INTO urls VALUES(1,'\(url)','Native title'); INSERT INTO visits VALUES(1,1,13300000000000001)")
-        try collector.configure([
-            HistoryCollectionSource(id:"safari:default", browser:.safari, browserType:"Safari", profileName:"Default", path:safari.url.path),
-            HistoryCollectionSource(id:"edge:Profile 1", browser:.chromium, browserType:"Edge", profileName:"Synthetic", path:edge.url.path)
-        ], pairEnabled:true)
-        try collector.collectAll()
-        guard let revision = try collector.pair()?.revision else { throw IntegrationFailure.assertion("missing pair") }
-        try collector.bind(profile:"edge:synthetic", revision:revision)
-        try collector.startRouting(true)
+        let revision = try startRouting(collector, safari: safari, edge: edge)
         let ms = ceil(Date().timeIntervalSince1970 * 1000) + 1
+        let viewerVisit = try JSONSerialization.data(withJSONObject: [["visitId": "8", "visitTime": ms, "url": "http://127.0.0.1:8766/?day=1"]])
+        try collector.collectReported(JSONDecoder().decode([ReportedVisit].self, from: viewerVisit), profile: "edge:synthetic", revision: revision)
+        try expect(try collector.candidateCount(), 0, "live collection excludes the local Viewer from delivery")
         let nativeTime = Int64(ms * 1000) + 11_644_473_600_000_000 + 437
         try edge.exec("BEGIN EXCLUSIVE; INSERT INTO visits VALUES(2,1,\(nativeTime))")
         let encoded = try JSONSerialization.data(withJSONObject:[["visitId":"2","visitTime":ms,"url":url]])

@@ -76,8 +76,12 @@ public enum HistorySourceReader {
         defer { sqlite3_exec(db, "ROLLBACK", nil, nil, nil) }
         try scanRows(db: db, browser: browser, viewerOrigins: viewerOrigins, batchSize: batchSize,
                      onStart: { try onStart(before, !immutable) }, onBatch: onBatch)
-        guard try identity(path) == before, try stamp(path) == metadata,
-              !immutable || walIsAbsent(path) else { throw HistorySourceReadError.replacedDuringRead }
+        guard try identity(path) == before, !immutable || walIsAbsent(path) else {
+            throw HistorySourceReadError.replacedDuringRead
+        }
+        if try stamp(path) != metadata, immutable || !readsWAL(db) {
+            throw HistorySourceReadError.replacedDuringRead
+        }
         try execute(db, "COMMIT")
         return before
     }
@@ -153,6 +157,12 @@ public enum HistorySourceReader {
     private static func walIsAbsent(_ path: String) -> Bool {
         var info = stat()
         return lstat(path + "-wal", &info) != 0 && errno == ENOENT
+    }
+    private static func readsWAL(_ db: OpaquePointer) -> Bool {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA main.journal_mode", -1, &statement, nil) == SQLITE_OK, let statement else { return false }
+        defer { sqlite3_finalize(statement) }
+        return sqlite3_step(statement) == SQLITE_ROW && text(statement, 0) == "wal"
     }
     static func databaseStamp(_ path: String) throws -> [Int64] {
         let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path

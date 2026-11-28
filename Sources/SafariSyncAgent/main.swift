@@ -106,8 +106,9 @@ private final class AgentRuntime: @unchecked Sendable {
         markReady(service: readyService)
     }
 
-    private func markReady(service: AgentService) {
+    private func markReady(service: AgentService, after issue: String? = nil) {
         lock.withLock {
+            if let issue, issueCode != issue { return }
             runtimeState = "ready"
             issueCode = nil
             guard cloudTrigger == nil else { return }
@@ -115,6 +116,20 @@ private final class AgentRuntime: @unchecked Sendable {
             cloudTrigger = timer
             timer.resume()
         }
+    }
+
+    private func retrySafariAccess() {
+        let issue = AgentIssueCode.safariAccessUnavailable
+        let components = lock.withLock { issueCode == issue ? (service, history) : (nil, nil) }
+        guard let service = components.0, let history = components.1 else { return }
+        do {
+            try history.validateAccessAndSchema()
+            markReady(service: service, after: issue)
+        } catch SafariHistoryError.incompatibleSchema {
+            lock.withLock {
+                if issueCode == issue { issueCode = AgentIssueCode.runtimeUnsupported }
+            }
+        } catch { return }
     }
 
     private var outdatedExtensionFamily: String?
@@ -133,7 +148,8 @@ private final class AgentRuntime: @unchecked Sendable {
             let instance = try HistoryCollector(databaseURL: runtimeDirectory.appendingPathComponent("Viewing/history.sqlite"))
             let timer = DispatchSource.makeTimerSource(queue: collectionQueue)
             timer.schedule(deadline: .now() + 1, repeating: 30, leeway: .seconds(1))
-            timer.setEventHandler {
+            timer.setEventHandler { [weak self] in
+                self?.retrySafariAccess()
                 try? instance.collectAll(onlyIfEnabled: true, reuseScansFor: .seconds(15 * 60))
             }
             lock.withLock { collector = instance; collectionTimer = timer }
@@ -238,6 +254,7 @@ private final class AgentRuntime: @unchecked Sendable {
     }
 
     func health() throws -> HealthSnapshot {
+        retrySafariAccess()
         let snapshot = lock.withLock { (service, history, runtimeState, issueCode) }
         if snapshot.2 == "blocked", let issue = snapshot.3 {
             return blockedHealth(issue: issue, service: snapshot.0)
@@ -293,7 +310,8 @@ private final class AgentRuntime: @unchecked Sendable {
         }
         if message.operation == "candidateVisits" {
             guard pair.since != nil, pair.revision == message.revision else { throw TypedError(code: "PAIR_CHANGED") }
-            return try JSONEncoder().encode(collector.browserCandidates())
+            guard let service = lock.withLock({ self.service }) else { throw TypedError(code: "AGENT_INITIALIZING", retryable: true) }
+            return try JSONEncoder().encode(service.browserCandidates(profileID: message.profileID))
         }
         if message.operation == "collectRemoval", let revision = message.revision, let before = message.removedAt {
             try collector.removeReported(profile: message.profileID, revision: revision, urls: message.allHistoryRemoved == true ? nil : message.removedURLs ?? [], before: before)
@@ -304,6 +322,7 @@ private final class AgentRuntime: @unchecked Sendable {
             try collector.collectReported(visits, profile: message.profileID, revision: revision)
             return try JSONEncoder().encode(["state":"collected"])
         }
+        retrySafariAccess()
         guard let service = lock.withLock({ runtimeState == "ready" ? service : nil }) else {
             let issue = lock.withLock { issueCode }
             return try JSONEncoder().encode(TypedError(

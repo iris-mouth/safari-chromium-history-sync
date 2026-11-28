@@ -1,7 +1,7 @@
 import Foundation
 
 public final class AgentService: @unchecked Sendable {
-    private struct OutboxEvent: Codable, Sendable {
+    private struct OutboxEvent: Codable, Equatable, Sendable {
         let eventID: String
         let sequence: Int64
         let url: URL
@@ -11,7 +11,7 @@ public final class AgentService: @unchecked Sendable {
         var sourceTime: Double?
     }
 
-    private struct RecoveryEntry: Codable, Sendable {
+    private struct RecoveryEntry: Codable, Equatable, Sendable {
         let eventID: String
         let profileID: String
         let url: URL
@@ -23,7 +23,7 @@ public final class AgentService: @unchecked Sendable {
         var nextRetryAt: Date
     }
 
-    private struct State: Codable, Sendable {
+    private struct State: Codable, Equatable, Sendable {
         var schemaVersion = 3
         var enabled = true
         var pairRevision: String?
@@ -31,6 +31,7 @@ public final class AgentService: @unchecked Sendable {
         var cursor: SafariArrivalCursor?
         var nextSafariSequence: Int64 = 1
         var outbox: [OutboxEvent] = []
+        var finishedCandidates: [String] = []
         var deliveredSafariVisitIDs: Set<Int64> = []
         var recovery: [RecoveryEntry] = []
         var unrecoverableCount = 0
@@ -39,7 +40,7 @@ public final class AgentService: @unchecked Sendable {
 
         private enum CodingKeys: String, CodingKey {
             case schemaVersion, enabled, pairRevision, activeProfileID, cursor, nextSafariSequence
-            case outbox, deliveredSafariVisitIDs, recovery, unrecoverableCount, cloud, browserACKSequences
+            case outbox, finishedCandidates, deliveredSafariVisitIDs, recovery, unrecoverableCount, cloud, browserACKSequences
         }
 
         init() {}
@@ -61,6 +62,7 @@ public final class AgentService: @unchecked Sendable {
             cursor = try values.decodeIfPresent(SafariArrivalCursor.self, forKey: .cursor)
             nextSafariSequence = try values.decodeIfPresent(Int64.self, forKey: .nextSafariSequence) ?? 1
             outbox = try values.decodeIfPresent([OutboxEvent].self, forKey: .outbox) ?? []
+            finishedCandidates = try values.decodeIfPresent([String].self, forKey: .finishedCandidates) ?? []
             deliveredSafariVisitIDs = try values.decodeIfPresent(Set<Int64>.self, forKey: .deliveredSafariVisitIDs) ?? []
             recovery = try values.decodeIfPresent([RecoveryEntry].self, forKey: .recovery) ?? []
             unrecoverableCount = try values.decodeIfPresent(Int.self, forKey: .unrecoverableCount) ?? 0
@@ -165,7 +167,6 @@ public final class AgentService: @unchecked Sendable {
                         provider: .safari, url: event.url, now: .now, title: event.title)
                 }
                 try persist(state)
-                let identity = try history.cloudSnapshot(deliveries: []).databaseIdentity
                 for event in events {
                     let receipt = try history.insertBrowserVisit(
                         eventID: event.eventID,
@@ -174,16 +175,14 @@ public final class AgentService: @unchecked Sendable {
                         deliveredAt: .now,
                         validating: cursor
                     )
-                    state.deliveredSafariVisitIDs.insert(receipt.visitID)
-                    try state.cloud.recordLocalDelivery(id: event.eventID, visitID: String(receipt.visitID),
-                        time: receipt.deliveredAt, now: .now, generation: receipt.generation,
-                        databaseIdentity: identity)
+                    try recordSafariReceipt(receipt, cursor: cursor, state: &state)
                     through = max(through, event.sequence)
                 }
                 try persist(state)
                 return try encode(.receipt(status: "ACCEPTED", throughSequence: through))
 
             case "pull" where message.stream == "safariToBrowser":
+                let previous = state
                 let now = Date()
                 try applyQueuedSafariDeliveries(state: &state, now: now)
                 for index in state.recovery.indices
@@ -204,55 +203,77 @@ public final class AgentService: @unchecked Sendable {
                         recoveryDelay(afterAttempt: retry.attempt)
                     )
                 }
-                let verified: Set<String>?
-                if let collector {
-                    verified = try dispatchCollected(collector, state: &state, message: message)
-                } else {
-                    verified = nil
-                    try harvestSafariVisits(state: &state, profileID: message.profileID)
-                }
                 let after = message.afterSequence ?? 0
                 let limit = max(1, min(message.limit ?? safariSyncMaximumPageSize, safariSyncMaximumPageSize))
-                let pending = state.outbox
-                    .filter { $0.profileID == message.profileID && $0.sequence > after && (verified?.contains($0.eventID) ?? true) }
-                    .prefix(limit)
+                var dispatch = CollectedDispatch()
+                let pending: [OutboxEvent]
+                if let collector {
+                    if !state.finishedCandidates.isEmpty {
+                        try collector.finishCandidates(state.finishedCandidates)
+                        state.finishedCandidates.removeAll()
+                    }
+                    let cursor = try safariWriteCursor(state: &state)
+                    dispatch = try dispatchCollected(collector, state: &state, message: message, cursor: cursor)
+                    pending = try verifiedOutbox(collector, state: &state, profile: message.profileID,
+                                                 after: after, limit: limit, cursor: cursor)
+                } else {
+                    try harvestSafariVisits(state: &state, profileID: message.profileID)
+                    pending = Array(state.outbox.lazy.filter {
+                        $0.profileID == message.profileID && $0.sequence > after
+                    }.prefix(limit))
+                }
                 var events: [SyncEvent] = []
                 var pageBytes = 512
                 for entry in pending {
                     let event = SyncEvent(eventID: entry.eventID, sequence: entry.sequence, url: entry.url)
                     let size = try JSONEncoder().encode(event).count + 1
-                    if pageBytes + size > 512 * 1024 {
-                        if events.isEmpty { throw TypedError(code: "EVENT_EXCEEDS_TRANSPORT_LIMIT") }
-                        break
+                    if 512 + size > 512 * 1024 {
+                        discardOutbox([entry.eventID], profile: message.profileID, state: &state)
+                        state.unrecoverableCount += 1
+                        continue
+                    }
+                    if pageBytes + size > 512 * 1024 { break }
+                    if message.capabilities?.contains("cloud-delivery-v1") == true {
+                        do {
+                            try state.cloud.reserve(id: event.eventID, profileID: message.profileID,
+                                provider: .browser, url: event.url, now: now)
+                        } catch let error as TypedError where error.code == "CLOUD_JOURNAL_FULL" {
+                            dispatch.journalFull = true
+                            break
+                        }
                     }
                     events.append(event)
                     pageBytes += size
                 }
-                if message.capabilities?.contains("cloud-delivery-v1") == true {
-                    for event in events {
-                        try state.cloud.reserve(id: event.eventID, profileID: message.profileID,
-                            provider: .browser, url: event.url, now: now)
+                state.unrecoverableCount += dispatch.oversized
+                state.finishedCandidates = dispatch.finished
+                if previous != state { try persist(state) }
+                var moreCandidates = false
+                if let collector, !dispatch.finished.isEmpty {
+                    try collector.finishCandidates(dispatch.finished)
+                    if dispatch.mayHaveMore {
+                        moreCandidates = try !collector.candidates(excludingBrowserURLs: pendingBrowserURLs(state, profile: message.profileID)).isEmpty
                     }
                 }
+                if events.isEmpty && dispatch.journalFull { throw TypedError(code: "CLOUD_JOURNAL_FULL", retryable: true) }
                 let last = events.last?.sequence ?? after
-                let hasMore = state.outbox.contains {
+                let hasMore = moreCandidates || state.outbox.contains {
                     $0.profileID == message.profileID && $0.sequence > last
                 }
-                try persist(state)
                 return try encode(.page(stream: "safariToBrowser", events: events, hasMore: hasMore,
                     capabilities: ["cloud-delivery-v1"]))
 
             case "ack" where message.stream == "safariToBrowser":
-                guard let through = message.throughSequence, through >= 0 else {
+                guard let through = message.throughSequence, through >= 0, through < state.nextSafariSequence else {
                     return try encode(.failure(TypedError(code: "INVALID_RECEIPT")))
                 }
-                if through <= (state.browserACKSequences[message.profileID] ?? -1) {
+                let hasPendingPrefix = state.outbox.contains { $0.profileID == message.profileID && $0.sequence <= through }
+                if !hasPendingPrefix, through <= (state.browserACKSequences[message.profileID] ?? -1) {
                     return try encode(.receipt(status: "ACKNOWLEDGED", throughSequence: through))
                 }
-                let hasPendingPrefix = state.outbox.contains { $0.profileID == message.profileID && $0.sequence <= through }
                 let hasClaimedRecovery = state.recovery.contains { $0.profileID == message.profileID
                     && (claimedIDs.isEmpty || claimedIDs.contains($0.eventID)) }
-                if !hasPendingPrefix, !hasClaimedRecovery, through < state.nextSafariSequence {
+                if !hasPendingPrefix, !hasClaimedRecovery {
                     return try encode(.receipt(status: "ACKNOWLEDGED", throughSequence: through))
                 }
                 let acknowledgedRecoveryIDs = Set(state.outbox.filter {
@@ -261,11 +282,12 @@ public final class AgentService: @unchecked Sendable {
                 if message.capabilities?.contains("cloud-delivery-v1") == true {
                     let expected = state.outbox.filter { entry in
                         entry.profileID == message.profileID && entry.sequence <= through
-                            && state.cloud.deliveries.contains { $0.id == entry.eventID
-                                && $0.profileID == message.profileID && $0.provider == .browser }
+                            && (entry.visitRow != nil || state.cloud.deliveries.contains { $0.id == entry.eventID
+                                && $0.profileID == message.profileID && $0.provider == .browser })
                     }
                     let receipts = message.localReceipts ?? []
                     guard receipts.count <= 128, Set(receipts.map(\.eventID)).count == receipts.count,
+                          Set(receipts.map(\.visitID)).count == receipts.count,
                           Set(expected.map(\.eventID)).isSubset(of: Set(receipts.map(\.eventID))),
                           receipts.allSatisfy({ receipt in
                               (expected.contains { $0.eventID == receipt.eventID && $0.sequence == receipt.sequence }
@@ -380,73 +402,142 @@ public final class AgentService: @unchecked Sendable {
             state.enabled = false
             state.activeProfileID = nil
             state.outbox.removeAll()
+            state.finishedCandidates.removeAll()
+            state.deliveredSafariVisitIDs.removeAll()
             state.recovery.removeAll()
             try persist(state)
         }
     }
 
-    private func dispatchCollected(_ collector: HistoryCollector, state: inout State, message: BrowserMessage) throws -> Set<String> {
+    private struct CollectedDispatch {
+        var finished: [String] = []
+        var oversized = 0
+        var journalFull = false
+        var mayHaveMore = false
+    }
+
+    public func browserCandidates(profileID: String) throws -> [HistoryCollector.BrowserCandidate] {
+        try lock.withLock {
+            guard let collector else { throw TypedError(code: "COLLECTION_UNAVAILABLE") }
+            let state = try persistence.load() ?? State()
+            guard state.activeProfileID == profileID else { throw TypedError(code: "PROFILE_NOT_ACTIVE") }
+            return try collector.browserCandidates(excludingBrowserURLs: pendingBrowserURLs(state, profile: profileID))
+        }
+    }
+
+    private func pendingBrowserURLs(_ state: State, profile: String) -> Set<URL> {
+        Set(state.cloud.deliveries.lazy.filter {
+            $0.profileID == profile && $0.provider == .browser && $0.localAppliedAt == nil && !$0.suppressed
+        }.map(\.url))
+    }
+
+    private func dispatchCollected(_ collector: HistoryCollector, state: inout State, message: BrowserMessage,
+                                   cursor: SafariArrivalCursor) throws -> CollectedDispatch {
         let profile = message.profileID
         let confirmed = Set(message.confirmed ?? [])
         let missing = Set(message.missing ?? [])
-        let cursor = try safariWriteCursor(state: &state)
-        let candidates = try collector.candidates()
-        let window = state.outbox.lazy.filter { $0.sequence > (message.afterSequence ?? 0) }.prefix(safariSyncMaximumPageSize)
-        let pending = window.compactMap { entry -> (Int64, URL, Double)? in
-            guard let id = entry.safariSourceID, let time = entry.sourceTime else { return nil }
-            return (id, entry.url, time)
+        let reserved = state.cloud.deliveries.filter {
+            $0.profileID == profile && $0.provider == .safari && $0.kind == "relay" && $0.localAppliedAt == nil
+                && !$0.suppressed && state.cloud.isCurrent($0)
         }
-        let fresh = candidates.filter { $0.browser == "safari" }.map { ($0.nativeID, $0.url, $0.visitTime) }
-        let live = try history.currentVisits(pending + fresh, cursor: cursor)
-        let inspected = Set(window.map(\.eventID))
-
-        let outbox = try state.outbox.filter { entry in
-            guard inspected.contains(entry.eventID), let id = entry.visitRow else { return true }
-            if let source = entry.safariSourceID, !live.contains(source) { return false }
-            return try collector.containsVisit(id)
+        if !reserved.isEmpty {
+            let committed = try history.committedReceipts(reserved, validating: cursor)
+            for receipt in committed { try recordSafariReceipt(receipt, cursor: cursor, state: &state) }
+            let unresolved = Set(reserved.map(\.id)).subtracting(committed.map(\.eventID))
+            let retained = try collector.existingCandidateEvents(Array(unresolved)).subtracting(missing)
+            state.cloud.discardUnappliedSafariRelays(unresolved.subtracting(retained), profile: profile)
         }
-        if outbox.count != state.outbox.count {
-            let retained = Set(outbox.map(\.eventID))
-            for entry in state.outbox where !retained.contains(entry.eventID) {
-                state.cloud.suppress(profileID: profile, urls: nil, id: entry.eventID)
-                state.recovery.removeAll { $0.eventID == entry.eventID }
-            }
-            state.outbox = outbox
-            try persist(state)
-        }
-        for visit in candidates {
-            if visit.browser == "safari", !live.contains(visit.nativeID) {
-                try collector.finishCandidate(visit.event)
+        let candidates = try collector.candidates(excludingBrowserURLs: pendingBrowserURLs(state, profile: profile))
+        var dispatch = CollectedDispatch()
+        var writes: [HistoryCollector.Candidate] = []
+        for visit in candidates where visit.browser == "chromium" {
+            if missing.contains(visit.event) || state.cloud.deliveries.contains(where: { $0.id == visit.event && $0.localAppliedAt != nil }) {
+                dispatch.finished.append(visit.event)
                 continue
             }
-            if visit.browser == "chromium" {
-                if missing.contains(visit.event) { try collector.finishCandidate(visit.event); continue }
-                guard confirmed.contains(visit.event) else { continue }
-            }
-            let destination: CloudProvider = visit.browser == "safari" ? .browser : .safari
-            let imported = state.cloud.deliveries.contains {
-                $0.profileID == profile && $0.provider != destination && $0.url == visit.url && $0.destinationVisitID == String(visit.nativeID)
-            }
-            if !imported && !state.cloud.isSafariAssistURL(visit.url) {
-                if destination == .browser {
-                    if !state.deliveredSafariVisitIDs.contains(visit.nativeID),
-                       !state.outbox.contains(where: { $0.eventID == visit.event }) {
-                        state.outbox.append(OutboxEvent(eventID: visit.event, sequence: state.nextSafariSequence, url: visit.url, profileID: profile, visitRow: visit.visitRow, safariSourceID: visit.nativeID, sourceTime: visit.visitTime))
-                        state.nextSafariSequence += 1
-                    }
-                } else {
-                    if state.cloud.deliveries.contains(where: { $0.profileID == profile && $0.provider == .browser && $0.url == visit.url && $0.localAppliedAt == nil && !$0.suppressed }) { continue }
-                    try state.cloud.reserve(id: visit.event, profileID: profile, provider: .safari, url: visit.url, now: .now, title: visit.title)
-                    try persist(state)
-                    let receipt = try history.insertBrowserVisit(eventID: visit.event, url: visit.url, title: visit.title, deliveredAt: .now, validating: cursor)
-                    state.deliveredSafariVisitIDs.insert(receipt.visitID)
-                    try state.cloud.recordLocalDelivery(id: visit.event, visitID: String(receipt.visitID), time: receipt.deliveredAt, now: .now, generation: receipt.generation, databaseIdentity: cursor.databaseIdentity)
+            guard confirmed.contains(visit.event) else {
+                if try visit.browserConfirmationExceedsLimit {
+                    dispatch.oversized += 1
+                    dispatch.finished.append(visit.event)
                 }
-                try persist(state)
+                continue
             }
-            try collector.finishCandidate(visit.event)
+            if state.cloud.isSafariAssistURL(visit.url) || state.cloud.deliveries.contains(where: {
+                $0.profileID == profile && $0.provider == .browser && $0.url == visit.url && $0.destinationVisitID == String(visit.nativeID)
+            }) {
+                dispatch.finished.append(visit.event)
+                continue
+            }
+            do {
+                try state.cloud.reserve(id: visit.event, profileID: profile, provider: .safari, url: visit.url, now: .now, title: visit.title)
+                writes.append(visit)
+            } catch let error as TypedError where error.code == "CLOUD_JOURNAL_FULL" {
+                dispatch.journalFull = true
+            }
         }
-        return inspected.union(candidates.filter { $0.browser == "safari" && live.contains($0.nativeID) }.map(\.event))
+        if !writes.isEmpty {
+            try persist(state)
+            for visit in writes {
+                let receipt = try history.insertBrowserVisit(eventID: visit.event, url: visit.url, title: visit.title,
+                                                           deliveredAt: .now, validating: cursor)
+                try recordSafariReceipt(receipt, cursor: cursor, state: &state)
+                dispatch.finished.append(visit.event)
+            }
+        }
+        for visit in candidates where visit.browser == "safari" {
+            let imported = state.deliveredSafariVisitIDs.remove(visit.nativeID) != nil || state.cloud.deliveries.contains {
+                $0.profileID == profile && $0.provider == .safari && $0.url == visit.url && $0.destinationVisitID == String(visit.nativeID)
+            }
+            if !imported && !state.cloud.isSafariAssistURL(visit.url) && !state.outbox.contains(where: { $0.eventID == visit.event }) {
+                state.outbox.append(OutboxEvent(eventID: visit.event, sequence: state.nextSafariSequence,
+                    url: visit.url, profileID: profile, visitRow: visit.visitRow, safariSourceID: visit.nativeID, sourceTime: visit.visitTime))
+                state.nextSafariSequence += 1
+            }
+            dispatch.finished.append(visit.event)
+        }
+        dispatch.mayHaveMore = candidates.count == safariSyncMaximumPageSize || candidates.count > dispatch.finished.count
+        return dispatch
+    }
+
+    private func recordSafariReceipt(_ receipt: DeliveryReceipt, cursor: SafariArrivalCursor, state: inout State, now: Date = .now) throws {
+        state.deliveredSafariVisitIDs.insert(receipt.visitID)
+        try state.cloud.recordLocalDelivery(id: receipt.eventID, visitID: String(receipt.visitID), time: receipt.deliveredAt,
+                                           now: now, generation: receipt.generation, databaseIdentity: cursor.databaseIdentity)
+    }
+
+    private func verifiedOutbox(_ collector: HistoryCollector, state: inout State, profile: String,
+                                after: Int64, limit: Int, cursor: SafariArrivalCursor) throws -> [OutboxEvent] {
+        var remaining = state.outbox.filter { $0.profileID == profile && $0.sequence > after }[...]
+        var verified: [OutboxEvent] = []
+        var discarded = Set<String>()
+        var batchSize = limit
+        repeat {
+            let batch = remaining.prefix(batchSize)
+            let visits = batch.compactMap { entry -> (Int64, URL, Double)? in
+                guard let id = entry.safariSourceID, let time = entry.sourceTime else { return nil }
+                return (id, entry.url, time)
+            }
+            let live = try history.currentVisits(visits, cursor: cursor)
+            let collected = try collector.existingVisits(batch.compactMap(\.visitRow))
+            for entry in batch {
+                if entry.visitRow.map(collected.contains) == false || entry.safariSourceID.map(live.contains) == false {
+                    discarded.insert(entry.eventID)
+                } else if verified.count < limit {
+                    verified.append(entry)
+                }
+            }
+            remaining = remaining.dropFirst(batch.count)
+            batchSize = safariSyncMaximumPageSize
+        } while verified.count < limit && !remaining.isEmpty
+        discardOutbox(discarded, profile: profile, state: &state)
+        return verified
+    }
+
+    private func discardOutbox(_ ids: Set<String>, profile: String, state: inout State) {
+        guard !ids.isEmpty else { return }
+        for id in ids { state.cloud.suppress(profileID: profile, urls: nil, id: id) }
+        state.outbox.removeAll { $0.profileID == profile && ids.contains($0.eventID) }
+        state.recovery.removeAll { $0.profileID == profile && ids.contains($0.eventID) }
     }
 
     /// Reads only aggregate cursor evidence. It never changes stored sync state.
@@ -584,7 +675,6 @@ public final class AgentService: @unchecked Sendable {
             return message.eventID != nil && message.outcome != nil
         case "cloudRemoval":
             return (message.removedURLs?.count ?? 0) <= 128
-                && (message.removedURLs ?? []).allSatisfy { $0.utf8.count <= 8192 }
                 && message.removedAt.map { $0.isFinite && $0 > 0
                     && $0 <= Date().timeIntervalSince1970 * 1000 + 60_000 } == true
         default:
@@ -683,7 +773,8 @@ public final class AgentService: @unchecked Sendable {
                   command.profileID == profile else { throw TypedError(code: "PROFILE_NOT_ACTIVE") }
             var plan: CloudRepairPlan?
             switch command.operation {
-            case "cloudStatus": break
+            case "cloudStatus":
+                return try state.cloud.diagnostics(profileID: profile, afterID: command.deliveryID)
             case "cloudSafariAssist":
                 guard let enabled = command.result, ["enable", "disable"].contains(enabled) else {
                     throw TypedError(code: "INVALID_MESSAGE")
@@ -740,8 +831,7 @@ public final class AgentService: @unchecked Sendable {
             default: throw TypedError(code: "INVALID_MESSAGE")
             }
             try persist(state)
-            return state.cloud.diagnostics(profileID: profile, plan: plan,
-                afterID: command.operation == "cloudStatus" ? command.deliveryID : nil)
+            return try state.cloud.diagnostics(profileID: profile, plan: plan)
         }
     }
 
@@ -757,13 +847,10 @@ public final class AgentService: @unchecked Sendable {
             && (collector == nil || $0.kind != "relay") }
         guard !queued.isEmpty else { return }
         let cursor = try safariWriteCursor(state: &state)
-        let identity = try history.cloudSnapshot(deliveries: []).databaseIdentity
         for entry in queued.prefix(128) {
             let receipt = try history.insertBrowserVisit(eventID: entry.id, url: entry.url, title: entry.title,
                 deliveredAt: now, validating: cursor)
-            state.deliveredSafariVisitIDs.insert(receipt.visitID)
-            try state.cloud.recordLocalDelivery(id: entry.id, visitID: String(receipt.visitID), time: receipt.deliveredAt,
-                now: now, generation: receipt.generation, databaseIdentity: identity)
+            try recordSafariReceipt(receipt, cursor: cursor, state: &state, now: now)
         }
     }
 

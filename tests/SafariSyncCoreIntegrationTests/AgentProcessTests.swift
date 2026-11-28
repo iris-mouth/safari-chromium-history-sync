@@ -28,7 +28,7 @@ enum AgentProcessTests {
             if let owner { process.arguments = ["--menu-pid", "\(owner)"] }
             var env = ProcessInfo.processInfo.environment
             env["SAFARI_SYNC_STATE_DIR"] = directory.path
-            env["SAFARI_SYNC_HISTORY_PATH"] = historyPath ?? fixture.url.path
+            env["SAFARI_SYNC_HISTORY_PATH"] = historyPath ?? safari.appendingPathComponent("History.db").path
             env["SAFARI_SYNC_SOCKET_PATH"] = socket
             env["SAFARI_SYNC_SYNTHETIC_TEST"] = "1"
             process.environment = env
@@ -172,6 +172,16 @@ enum AgentProcessTests {
         let page = try object(browser("pull", confirmed))
         try expect((page["events"] as? [[String: Any]])?.first?["url"] as? String, "https://synthetic-new.example/", "only newly collected Safari visit delivered")
         try expect(try fixture.scalarInt("SELECT count(*) FROM history_items WHERE url='https://synthetic-other.example/'"), 1, "confirmed Chromium candidate delivered to Safari")
+        let safariLink = safari.appendingPathComponent("History.db")
+        try FileManager.default.removeItem(at: safariLink)
+        try expect(try object(browser("pull", fields))["code"] as? String, AgentIssueCode.safariAccessUnavailable,
+                   "temporarily unavailable Safari history stops delivery")
+        try FileManager.default.createSymbolicLink(at: safariLink, withDestinationURL: fixture.url)
+        let retried = try object(browser("pull", fields))
+        let pendingID = (page["events"] as? [[String: Any]])?.first?["eventId"] as? String
+        guard let pendingID else { throw IntegrationFailure.assertion("missing queued visit") }
+        try expect((retried["events"] as? [[String: Any]])?.first?["eventId"] as? String, pendingID,
+                   "restoring the same Safari database resumes the original delivery on the next pull")
         let fastTime = Date().timeIntervalSince1970 * 1000
         let fastURL = "https://synthetic-fast.example/"
         let report: [String:Any] = ["revision":revision, "visits":[["visitId":"9", "visitTime":fastTime, "url":fastURL]]]
