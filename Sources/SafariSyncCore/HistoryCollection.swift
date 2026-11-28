@@ -51,6 +51,15 @@ public enum HistoryCollectionError: Error {
 public final class HistoryCollector: @unchecked Sendable {
     private let lock = NSLock()
     private let cancellationLock = NSLock()
+    private struct ScanFile: Hashable {
+        let source: String
+        let path: String
+    }
+    private struct CompletedScan {
+        let stamp: [Int64]
+        let finished: ContinuousClock.Instant
+    }
+    private var completedScans: [ScanFile: CompletedScan] = [:]
     private var cancellationVersion: UInt64 = 0
     private let databasePath: String
     private let db: HistoryWriteDB
@@ -178,7 +187,10 @@ public final class HistoryCollector: @unchecked Sendable {
 
     public func setEnabled(_ enabled: Bool) throws {
         if !enabled { cancelCurrent() }
-        try lock.withLock { try db.prepare("UPDATE collection_settings SET value=? WHERE key='enabled'").run([.text(enabled ? "1" : "0")]) }
+        try lock.withLock {
+            completedScans.removeAll()
+            try db.prepare("UPDATE collection_settings SET value=? WHERE key='enabled'").run([.text(enabled ? "1" : "0")])
+        }
     }
     public func isEnabled() throws -> Bool {
         let reader = try HistoryWriteDB(path: databasePath, readOnly: true)
@@ -189,6 +201,7 @@ public final class HistoryCollector: @unchecked Sendable {
     public func setViewerOrigin(_ value: String?) throws {
         cancelCurrent()
         try lock.withLock {
+            completedScans.removeAll()
             var origins = Set(try storedViewerOrigins())
             if let value, !value.isEmpty {
                 guard let url = URL(string: value), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { throw HistoryCollectionError.invalidSource }
@@ -222,6 +235,7 @@ public final class HistoryCollector: @unchecked Sendable {
     public func configure(_ sources: [HistoryCollectionSource], pairEnabled: Bool? = nil, expectedRemoved: Int64? = nil, expectedPending: Int64? = nil, queued: Set<String> = []) throws {
         cancelCurrent()
         try lock.withLock {
+            completedScans.removeAll()
             guard Set(sources.map(\.id)).count == sources.count,
                   sources.allSatisfy({ !$0.id.isEmpty && !$0.path.isEmpty && !$0.browserType.isEmpty }) else { throw HistoryCollectionError.invalidSource }
             try db.transaction {
@@ -311,17 +325,24 @@ public final class HistoryCollector: @unchecked Sendable {
         }()
     }
 
-    /// Runs a full scan for every selected source. Failures are recorded and do
-    /// not stop the other sources. Call again to retry.
-    public func collectAll(onlyIfEnabled: Bool = false) throws {
+    public func collectAll(onlyIfEnabled: Bool = false, reuseScansFor maxAge: Duration = .zero) throws {
         let version = cancellationLock.withLock { cancellationVersion }
         try lock.withLock {
             if onlyIfEnabled, try db.scalarInt("SELECT value='1' FROM collection_settings WHERE key='enabled'") == 0 { return }
             for source in try Self.readSources(db) {
                 if cancelled(version) { return }
                 do {
-                    try collect(source, cancellationVersion: version)
-                    if source.browser == .chromium && !cancelled(version) { try? collectChromiumIcons(source, cancellationVersion: version) }
+                    try scanIfNeeded(ScanFile(source: source.id, path: source.path), maxAge: maxAge) {
+                        try collect(source, cancellationVersion: version)
+                        return try source.browser != .chromium || db.scalarInt("SELECT EXISTS(SELECT 1 FROM api_visits)") == 0
+                    }
+                    if source.browser == .chromium && !cancelled(version) {
+                        let path = URL(fileURLWithPath: source.path).deletingLastPathComponent().appendingPathComponent("Favicons").path
+                        try? scanIfNeeded(ScanFile(source: source.id, path: path), maxAge: maxAge) {
+                            try collectChromiumIcons(source, path: path, cancellationVersion: version)
+                            return true
+                        }
+                    }
                 } catch HistorySourceReadError.waitingForUnlock {
                     try db.transaction {
                         try db.prepare("DELETE FROM scan_visits WHERE source_id=?").run([.text(source.id)])
@@ -341,6 +362,16 @@ public final class HistoryCollector: @unchecked Sendable {
                     }
                 }
             }
+        }
+    }
+
+    private func scanIfNeeded(_ file: ScanFile, maxAge: Duration, scan: () throws -> Bool) throws {
+        let before = try? HistorySourceReader.databaseStamp(file.path)
+        if let previous = completedScans[file], previous.stamp == before,
+           previous.finished.duration(to: .now) < maxAge { return }
+        completedScans.removeValue(forKey: file)
+        if try scan(), let before, before == (try? HistorySourceReader.databaseStamp(file.path)) {
+            completedScans[file] = CompletedScan(stamp: before, finished: .now)
         }
     }
 
@@ -438,8 +469,7 @@ public final class HistoryCollector: @unchecked Sendable {
         }
     }
 
-    private func collectChromiumIcons(_ source: HistoryCollectionSource, cancellationVersion: UInt64) throws {
-        let iconPath = URL(fileURLWithPath: source.path).deletingLastPathComponent().appendingPathComponent("Favicons").path
+    private func collectChromiumIcons(_ source: HistoryCollectionSource, path iconPath: String, cancellationVersion: UInt64) throws {
         var sourceDB: OpaquePointer?
         guard sqlite3_open_v2(iconPath, &sourceDB, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let sourceDB else {
             if let sourceDB { sqlite3_close(sourceDB) }; throw HistoryCollectionError.sqlite("icons unavailable")
@@ -504,6 +534,14 @@ public final class HistoryCollector: @unchecked Sendable {
             }
         }
     }
+    func resetRouting() throws {
+        try lock.withLock {
+            try db.transaction {
+                try db.exec("UPDATE pair SET since=NULL, revision=lower(hex(randomblob(16))); DELETE FROM delivery_candidates")
+            }
+        }
+    }
+
     public func startRouting(_ enabled: Bool) throws {
         try lock.withLock {
             if enabled {
@@ -652,6 +690,7 @@ public final class HistoryCollector: @unchecked Sendable {
                         VALUES(?,?,?,?,?,?,?,?,?,?)
                         """).run([.text(source.id),.text(generation),.integer(id),.text(visit.url),visit.title.map(HistorySQLValue.text) ?? .null,
                                  .integer(raw),.integer(t.seconds),.real(t.fraction),.text(HistorySearch.normalize(visit.title ?? "")),.text(HistorySearch.normalize(visit.url))])
+                    completedScans.removeValue(forKey: ScanFile(source: source.id, path: source.path))
                     try db.prepare("INSERT INTO api_visits VALUES(last_insert_rowid(),?)").run([.real(now)])
                     accepted = true
                 }

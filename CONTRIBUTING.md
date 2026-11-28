@@ -15,7 +15,17 @@ npm --prefix web test
 ./scripts/package-app.sh
 ```
 
-The package is written to `dist/`. Follow the [app setup](README.md#install).
+The default build uses ad hoc signing and writes to `dist/local/`. It requires no
+Apple Developer Program membership or signing certificate. For a Developer ID release, set `DEVELOPER_ID_APPLICATION`
+to the full Developer ID Application identity and run `./scripts/package-app.sh --developer-id`.
+Release packages go to `dist/`. The app and its helpers share the signing identity.
+The installer package itself remains unsigned.
+
+For updates between Developer ID builds, set `PREVIOUS_SIGNED_APP` to the previous
+release app. Packaging verifies that the new app satisfies the previous app's
+designated requirement. Test an in-place update on a Mac with Full Disk Access
+already granted and confirm both sources complete a scan. Moving from an ad hoc
+build to Developer ID can require a fresh grant. Follow the [app setup](README.md#install).
 Update Japanese and English strings together when changing the interface.
 
 ## Test data

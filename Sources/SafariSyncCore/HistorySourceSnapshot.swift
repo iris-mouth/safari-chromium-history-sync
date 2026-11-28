@@ -154,6 +154,11 @@ public enum HistorySourceReader {
         var info = stat()
         return lstat(path + "-wal", &info) != 0 && errno == ENOENT
     }
+    static func databaseStamp(_ path: String) throws -> [Int64] {
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        let main = try stamp(resolved)
+        return try walIsAbsent(resolved) ? main : main + stamp(resolved + "-wal")
+    }
     private static func stamp(_ path: String) throws -> [Int64] {
         var info = stat()
         guard stat(path, &info) == 0 else { throw HistorySourceReadError.unavailable(path) }

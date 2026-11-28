@@ -83,7 +83,7 @@ public final class SafariHistoryStore: @unchecked Sendable {
         }
     }
 
-    public func arrivalBaseline(authenticationKey: Data) throws -> SafariArrivalCursor {
+    public func arrivalBaseline() throws -> SafariArrivalCursor {
         try lock.withLock {
             let db = try Connection(path: databaseURL.path)
             defer { db.close() }
@@ -101,19 +101,19 @@ public final class SafariHistoryStore: @unchecked Sendable {
                 return SafariArrivalCursor(
                     databaseIdentity: try databaseIdentity(),
                     visitID: id,
-                    rowAuthenticator: rowHMAC(id: id, url: url, time: time, key: authenticationKey)
+                    rowAuthenticator: rowDigest(id: id, url: url, time: time)
                 )
             }
             return SafariArrivalCursor(
                 databaseIdentity: try databaseIdentity(),
                 visitID: 0,
-                rowAuthenticator: rowHMAC(id: 0, url: "EMPTY", time: 0, key: authenticationKey)
+                rowAuthenticator: rowDigest(id: 0, url: "EMPTY", time: 0)
             )
         }
     }
 
     func currentVisits(_ visits: [(id: Int64, url: URL, milliseconds: Double)],
-                       cursor: SafariArrivalCursor, authenticationKey: Data) throws -> Set<Int64> {
+                       cursor: SafariArrivalCursor) throws -> Set<Int64> {
         try lock.withLock {
             guard try databaseIdentity() == cursor.databaseIdentity else { throw SafariHistoryError.historyIdentityChanged }
             let db = try Connection(path: databaseURL.path, readOnly: true)
@@ -121,7 +121,7 @@ public final class SafariHistoryStore: @unchecked Sendable {
             try db.exec("BEGIN")
             defer { try? db.exec("ROLLBACK") }
             try validateSchema(db)
-            try validateAnchor(cursor, db: db, key: authenticationKey)
+            try validateAnchor(cursor, db: db)
             let query = try db.prepare("SELECT i.url,v.visit_time FROM history_visits v JOIN history_items i ON i.id=v.history_item WHERE v.id=?")
             defer { sqlite3_finalize(query) }
             var current = Set<Int64>()
@@ -142,7 +142,7 @@ public final class SafariHistoryStore: @unchecked Sendable {
     }
 
     /// Diagnostic only: never advances the cursor or returns URLs, titles or keys.
-    public func inspectCursor(_ cursor: SafariArrivalCursor, authenticationKey: Data) throws -> SafariCursorInspection {
+    public func inspectCursor(_ cursor: SafariArrivalCursor) throws -> SafariCursorInspection {
         try lock.withLock {
             let identity = try databaseIdentity()
             let db = try Connection(path: databaseURL.path, readOnly: true)
@@ -154,7 +154,7 @@ public final class SafariHistoryStore: @unchecked Sendable {
             let anchor: String
             var anchorTime: Double?
             if cursor.visitID == 0 {
-                anchor = rowHMAC(id: 0, url: "EMPTY", time: 0, key: authenticationKey) == cursor.rowAuthenticator ? "matches" : "changed"
+                anchor = rowDigest(id: 0, url: "EMPTY", time: 0) == cursor.rowAuthenticator ? "matches" : "changed"
             } else {
                 let query = try db.prepare("""
                   SELECT hi.url, hv.visit_time FROM history_visits hv
@@ -166,8 +166,8 @@ public final class SafariHistoryStore: @unchecked Sendable {
                 case SQLITE_DONE: anchor = "missing"
                 case SQLITE_ROW:
                     let visitTime = sqlite3_column_double(query, 1)
-                    let value = rowHMAC(id: cursor.visitID, url: columnText(query, index: 0),
-                                        time: visitTime, key: authenticationKey)
+                    let value = rowDigest(id: cursor.visitID, url: columnText(query, index: 0),
+                                        time: visitTime)
                     anchor = value == cursor.rowAuthenticator ? "matches" : "changed"
                     let unixTime = visitTime + 978_307_200
                     if anchor == "matches", unixTime.isFinite { anchorTime = unixTime }
@@ -189,7 +189,6 @@ public final class SafariHistoryStore: @unchecked Sendable {
 
     public func newVisits(
         after cursor: SafariArrivalCursor,
-        authenticationKey: Data,
         limit: Int = 128
     ) throws -> (events: [SafariVisit], cursor: SafariArrivalCursor) {
         try lock.withLock {
@@ -200,7 +199,7 @@ public final class SafariHistoryStore: @unchecked Sendable {
             let db = try Connection(path: databaseURL.path)
             defer { db.close() }
             try validateSchema(db)
-            try validateAnchor(cursor, db: db, key: authenticationKey)
+            try validateAnchor(cursor, db: db)
             let query = try db.prepare("""
               SELECT hv.id, hi.url, hv.visit_time
               FROM history_visits hv JOIN history_items hi ON hi.id = hv.history_item
@@ -221,7 +220,7 @@ public final class SafariHistoryStore: @unchecked Sendable {
                 next = SafariArrivalCursor(
                     databaseIdentity: cursor.databaseIdentity,
                     visitID: id,
-                    rowAuthenticator: rowHMAC(id: id, url: source, time: time, key: authenticationKey)
+                    rowAuthenticator: rowDigest(id: id, url: source, time: time)
                 )
             }
             return (events, next)
@@ -233,8 +232,7 @@ public final class SafariHistoryStore: @unchecked Sendable {
         url: URL,
         title: String?,
         deliveredAt: Date,
-        validating cursor: SafariArrivalCursor? = nil,
-        authenticationKey: Data? = nil
+        validating cursor: SafariArrivalCursor? = nil
     ) throws -> DeliveryReceipt {
         guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
             throw SafariHistoryError.invalidURL
@@ -264,8 +262,7 @@ public final class SafariHistoryStore: @unchecked Sendable {
                     guard cursor.databaseIdentity == (try databaseIdentity()) else {
                         throw SafariHistoryError.historyIdentityChanged
                     }
-                    guard let authenticationKey else { throw SafariHistoryError.historyAnchorInvalid }
-                    try validateAnchor(cursor, db: db, key: authenticationKey)
+                    try validateAnchor(cursor, db: db)
                 }
                 if let receipt = completed {
                     try db.exec("COMMIT")
@@ -401,27 +398,42 @@ public final class SafariHistoryStore: @unchecked Sendable {
         return (current, synced)
     }
 
-    private func validateAnchor(_ cursor: SafariArrivalCursor, db: Connection, key: Data) throws {
-        if cursor.visitID == 0 {
-            let expected = rowHMAC(id: 0, url: "EMPTY", time: 0, key: key)
-            guard expected == cursor.rowAuthenticator else {
-                throw SafariHistoryError.historyAnchorInvalid
+    func migratedCursor(_ cursor: SafariArrivalCursor, secret: Data) throws -> SafariArrivalCursor {
+        try lock.withLock {
+            let db = try Connection(path: databaseURL.path, readOnly: true)
+            defer { db.close() }
+            try validateSchema(db)
+            let bytes = try anchorBytes(cursor, db: db)
+            let digest: Data
+            if let bytes, HMAC<SHA256>.isValidAuthenticationCode(cursor.rowAuthenticator, authenticating: bytes,
+                                                                 using: SymmetricKey(data: secret)) {
+                digest = Data(SHA256.hash(data: bytes))
+            } else {
+                let invalidAnchorDigest = Data()
+                digest = invalidAnchorDigest
             }
-            return
+            return SafariArrivalCursor(databaseIdentity: cursor.databaseIdentity, visitID: cursor.visitID, rowAuthenticator: digest)
         }
+    }
+
+    private func validateAnchor(_ cursor: SafariArrivalCursor, db: Connection) throws {
+        guard let bytes = try anchorBytes(cursor, db: db), Data(SHA256.hash(data: bytes)) == cursor.rowAuthenticator else {
+            throw SafariHistoryError.historyAnchorInvalid
+        }
+    }
+
+    private func anchorBytes(_ cursor: SafariArrivalCursor, db: Connection) throws -> Data? {
+        if cursor.visitID == 0 { return rowBytes(id: 0, url: "EMPTY", time: 0) }
         let query = try db.prepare("""
           SELECT hi.url, hv.visit_time FROM history_visits hv
           JOIN history_items hi ON hi.id = hv.history_item WHERE hv.id = ?
           """)
         defer { sqlite3_finalize(query) }
         sqlite3_bind_int64(query, 1, cursor.visitID)
-        guard sqlite3_step(query) == SQLITE_ROW else {
-            throw SafariHistoryError.historyAnchorInvalid
-        }
-        let url = columnText(query, index: 0)
-        let time = sqlite3_column_double(query, 1)
-        guard rowHMAC(id: cursor.visitID, url: url, time: time, key: key) == cursor.rowAuthenticator else {
-            throw SafariHistoryError.historyAnchorInvalid
+        switch sqlite3_step(query) {
+        case SQLITE_ROW: return rowBytes(id: cursor.visitID, url: columnText(query, index: 0), time: sqlite3_column_double(query, 1))
+        case SQLITE_DONE: return nil
+        default: throw db.error()
         }
     }
 
@@ -433,9 +445,12 @@ public final class SafariHistoryStore: @unchecked Sendable {
         return "\(info.st_dev):\(info.st_ino)"
     }
 
-    private func rowHMAC(id: Int64, url: String, time: Double, key: Data) -> Data {
-        let value = Data("\(id)\n\(url)\n\(time.bitPattern)".utf8)
-        return Data(HMAC<SHA256>.authenticationCode(for: value, using: SymmetricKey(data: key)))
+    private func rowBytes(id: Int64, url: String, time: Double) -> Data {
+        Data("\(id)\n\(url)\n\(time.bitPattern)".utf8)
+    }
+
+    private func rowDigest(id: Int64, url: String, time: Double) -> Data {
+        Data(SHA256.hash(data: rowBytes(id: id, url: url, time: time)))
     }
 
     private func ensureHistoryItem(_ db: Connection, url: String) throws -> Int64 {

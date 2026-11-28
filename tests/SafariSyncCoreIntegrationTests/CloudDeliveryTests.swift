@@ -29,7 +29,7 @@ enum CloudDeliveryTests {
 
     static func service(_ fixture: HistoryFixture) -> AgentService {
         AgentService(history: SafariHistoryStore(databaseURL: fixture.url, ledgerURL: fixture.ledgerURL),
-            stateURL: fixture.stateURL, secret: secret)
+            stateURL: fixture.stateURL)
     }
 
     static func exchange(_ service: AgentService, _ fields: [String: Any]) throws -> [String: Any] {
@@ -311,9 +311,7 @@ enum CloudDeliveryTests {
         _ = try first.selectProfile(profile)
         try publish(first)
         let original = try diagnostics(first).deliveries[0]
-        let key = SymmetricKey(data: SHA256.hash(data: secret + Data("agent-state-v1".utf8)))
-        let box = try AES.GCM.SealedBox(combined: Data(contentsOf: fixture.stateURL))
-        var state = try JSONSerialization.jsonObject(with: AES.GCM.open(box, using: key)) as! [String: Any]
+        var state = try JSONSerialization.jsonObject(with: Data(contentsOf: fixture.stateURL)) as! [String: Any]
         var cloud = state["cloud"] as! [String: Any]
         var entries = cloud["deliveries"] as! [[String: Any]]
         for key in ["localAppliedAt", "destinationVisitID", "destinationTime", "databaseIdentity", "generation"] {
@@ -322,7 +320,7 @@ enum CloudDeliveryTests {
         cloud["deliveries"] = entries
         state["cloud"] = cloud
         state["deliveredSafariVisitIDs"] = []
-        try AES.GCM.seal(JSONSerialization.data(withJSONObject: state), using: key).combined!.write(to: fixture.stateURL)
+        try JSONSerialization.data(withJSONObject: state).write(to: fixture.stateURL)
         let restarted = service(fixture)
         try restarted.pollCloud(now: Date().addingTimeInterval(120), safariIsRunning: true) { false }
         try expect(try fixture.scalarInt("SELECT COUNT(*) FROM history_visits"), 1, "ledger prevents crash duplication")
@@ -421,8 +419,9 @@ enum CloudDeliveryTests {
         let key = SymmetricKey(data: SHA256.hash(data: secret + Data("agent-state-v1".utf8)))
         let legacy = try JSONSerialization.data(withJSONObject: ["schemaVersion": 2,
             "activeProfileID": profile, "enabled": true])
-        try AES.GCM.seal(legacy, using: key).combined!.write(to: fixture.stateURL)
+        try AES.GCM.seal(legacy, using: key).combined!.write(to: fixture.legacyStateURL)
         let agent = service(fixture)
+        try agent.migrateLegacyState { secret }
         try expect(try agent.status().activeProfileID, profile, "v2 profile survives migration")
         try expect(try agent.status().cloud?.monitored, 0, "migration starts at a cloud monitoring baseline")
         _ = try agent.selectProfile(profile)

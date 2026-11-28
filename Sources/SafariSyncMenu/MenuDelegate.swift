@@ -330,7 +330,10 @@ final class MenuDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
                 try await checkCommand(MenuCommand(operation: "cloudSafariAssist", profileID: profile, result: result))
                 syncFeedback.stringValue = ""
                 await refreshStatusAsync()
-            } catch { syncFeedback.stringValue = error.localizedDescription }
+            } catch {
+                syncFeedback.stringValue = error.localizedDescription
+                await refreshStatusAsync()
+            }
             assistBusy = false
             await refreshPairLabel()
         }
@@ -405,8 +408,8 @@ final class MenuDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
                 Task { await runRecoveryCommand(RecoveryCommandPolicy.resetSafariCursor) }
             }
         case AgentIssueCode.stateUnreadable:
-            alert.informativeText = NSLocalizedString("Saved sync state could not be read. Resetting it may discard pending deliveries and the browser selection. Safari and Chrome/Edge browsing history is preserved, and sync restarts from the current end of history.", comment: "")
-            alert.addButton(withTitle: NSLocalizedString("Reset Sync State & Resume", comment: ""))
+            alert.informativeText = NSLocalizedString("Resetting the unreadable sync state discards its pending deliveries and saved sync preferences. Browser history is preserved. You can then turn sync on again.", comment: "")
+            alert.addButton(withTitle: NSLocalizedString("Reset Sync State", comment: ""))
             alert.addButton(withTitle: NSLocalizedString("Cancel", comment: ""))
             if alert.runModal() == .alertFirstButtonReturn {
                 Task { await runRecoveryCommand(RecoveryCommandPolicy.resetAgentState) }
@@ -414,7 +417,7 @@ final class MenuDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         case AgentIssueCode.keychainUnavailable:
             alert.informativeText = NSLocalizedString("Check the Keychain lock and access permissions, then restart the history service in Settings → General.", comment: "")
             alert.runModal()
-        case AgentIssueCode.collectionUnavailable:
+        case AgentIssueCode.collectionUnavailable, AgentIssueCode.stateStorageUnavailable:
             presentSettings(tab: "General")
             return
         default:
@@ -436,6 +439,7 @@ final class MenuDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         case AgentIssueCode.historyAnchorInvalid: NSLocalizedString("Sync Stopped: Safari History Changed", comment: "")
         case AgentIssueCode.safariAccessUnavailable: NSLocalizedString("Safari History Access Required", comment: "")
         case AgentIssueCode.keychainUnavailable: NSLocalizedString("Sync Stopped: Keychain Unavailable", comment: "")
+        case AgentIssueCode.stateStorageUnavailable: NSLocalizedString("Sync storage unavailable. Check free space and file permissions, then restart the history service.", comment: "")
         case AgentIssueCode.stateUnreadable: NSLocalizedString("Sync Stopped: Saved State Unreadable", comment: "")
         case AgentIssueCode.collectionUnavailable: NSLocalizedString("Collection: Unavailable", comment: "")
         case "agentVersionMismatch": NSLocalizedString("Restart the Updated Sync Service", comment: "")
@@ -485,9 +489,9 @@ final class MenuDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
             }
             await refreshStatusAsync()
             let detail = operation == RecoveryCommandPolicy.resetSafariCursor
-                ? NSLocalizedString("Sync resumed from the current end of Safari history. Pending deliveries are preserved.", comment: "")
-                : NSLocalizedString("Sync state was reset and sync resumed from the current end of Safari history. Safari and Chrome/Edge browsing history is preserved.", comment: "")
-            showMessage(title: NSLocalizedString("Sync Resumed", comment: ""), detail: detail)
+                ? NSLocalizedString("The sync position now matches the current Safari history. Pending deliveries are preserved.", comment: "")
+                : NSLocalizedString("Sync state was reset. Turn on Browser Sync when you are ready.", comment: "")
+            showMessage(title: NSLocalizedString("Recovery Complete", comment: ""), detail: detail)
         } catch {
             NSAlert(error: error).runModal()
             await refreshStatusAsync()
@@ -610,7 +614,10 @@ final class MenuDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
                 try await checkCommand(MenuCommand(operation: "setSyncEnabled", result: requested ? "enable" : "disable"))
                 syncFeedback.stringValue = ""
                 await refreshStatusAsync()
-            } catch { syncFeedback.stringValue = error.localizedDescription }
+            } catch {
+                syncFeedback.stringValue = error.localizedDescription
+                await refreshStatusAsync()
+            }
             await refreshPairLabel()
         }
     }
@@ -649,7 +656,7 @@ final class MenuDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWin
         compatibilityInfo.stringValue = compatibilityDescription()
         let issue = health?.issueCode
         let commonIssue = health == nil || [AgentIssueCode.safariAccessUnavailable, AgentIssueCode.keychainUnavailable,
-                                            AgentIssueCode.collectionUnavailable, "agentVersionMismatch", "legacyWriterDetected"].contains(issue ?? "")
+                                            AgentIssueCode.collectionUnavailable, AgentIssueCode.stateStorageUnavailable, "agentVersionMismatch", "legacyWriterDetected"].contains(issue ?? "")
         syncIssueLabel.stringValue = issue.map { message(for: $0) } ?? ""
         syncIssueLabel.isHidden = issue == nil
         syncGeneralButton.isHidden = !commonIssue

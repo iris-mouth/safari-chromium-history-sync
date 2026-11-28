@@ -54,7 +54,7 @@ struct SafariSyncCoreIntegrationTests {
         try classifiesOnlySQLiteContentionAsTransient()
         try migratesVersionOneAgentState()
         try rejectsFutureAgentState()
-        try keyLossReportsUnrecoverableWork()
+        try migratesPendingWorkAcrossRestart()
         try ipcSecretRequiresOwnerOnlyRegularFile()
         try partialIPCFrameTimesOut()
         try slowIPCFrameHasTotalDeadline()
@@ -93,9 +93,8 @@ struct SafariSyncCoreIntegrationTests {
         let fixture = try HistoryFixture()
         try fixture.insertSafariVisit(url: "https://cursor-fixture.example/anchor")
         let store = SafariHistoryStore(databaseURL: fixture.url, ledgerURL: fixture.ledgerURL)
-        let key = Data(repeating: 47, count: 32)
-        let old = try store.arrivalBaseline(authenticationKey: key)
-        let service = AgentService(history: store, stateURL: fixture.stateURL, secret: key)
+        let old = try store.arrivalBaseline()
+        let service = AgentService(history: store, stateURL: fixture.stateURL)
         _ = try service.selectProfile("edge:fixture")
         let stateBefore = try Data(contentsOf: fixture.stateURL)
         let replaced = SafariArrivalCursor(databaseIdentity: "replaced", visitID: old.visitID, rowAuthenticator: old.rowAuthenticator)
@@ -103,16 +102,16 @@ struct SafariSyncCoreIntegrationTests {
         let serviceResult = try service.inspectSafariCursor()
         try expect(serviceResult?.identityMatches, true, "inspection reads the current stored cursor")
         try expect(try Data(contentsOf: fixture.stateURL), stateBefore, "inspection does not rewrite sync state")
-        let unchanged = try store.inspectCursor(replaced, authenticationKey: key)
+        let unchanged = try store.inspectCursor(replaced)
         try expect(unchanged.identityMatches, false, "different database identity is reported")
         try expect(unchanged.anchorState, "matches", "matching old anchor is reported without exposing the URL")
         try expect(unchanged.visitsAfterCursorID, 1, "later current rows are counted")
         try expect(unchanged.matchedAnchorUnixTime, 1_878_307_200, "matching anchor time is available for investigation")
         try expect(try fixture.scalarInt("SELECT count(*) FROM history_visits"), 2, "inspection does not change source history")
         try fixture.exec("UPDATE history_visits SET visit_time=visit_time+1 WHERE id=1")
-        try expect(try store.inspectCursor(replaced, authenticationKey: key).anchorState, "changed", "changed anchor is distinct")
+        try expect(try store.inspectCursor(replaced).anchorState, "changed", "changed anchor is distinct")
         try fixture.exec("DELETE FROM history_visits WHERE id=1")
-        try expect(try store.inspectCursor(replaced, authenticationKey: key).anchorState, "missing", "missing anchor is distinct")
+        try expect(try store.inspectCursor(replaced).anchorState, "missing", "missing anchor is distinct")
     }
 
     static func acceptsEquivalentSchemaStructures() throws {
@@ -173,7 +172,7 @@ struct SafariSyncCoreIntegrationTests {
         let compatibility = try CompatibilityGate.assess(CompatibilityTuple(macOSVersion: "28.0.0", macOSBuild: "future", safariBuild: "future", historyServiceSHA256: "unavailable"))
         let history = SafariHistoryStore(databaseURL: fixture.url, ledgerURL: fixture.ledgerURL)
         try history.validateAccessAndSchema()
-        let service = AgentService(history: history, stateURL: fixture.stateURL, secret: Data(repeating: 7, count: 32), compatibility: compatibility)
+        let service = AgentService(history: history, stateURL: fixture.stateURL, compatibility: compatibility)
         _ = try service.selectProfile("chrome:compatible")
         let status = try service.status()
         try expect(status.runtimeState, "ready", "unverified environment can run")
@@ -231,7 +230,7 @@ struct SafariSyncCoreIntegrationTests {
             let fixture = try HistoryFixture(schemaTransform: mutate)
             let store = SafariHistoryStore(databaseURL: fixture.url, ledgerURL: fixture.ledgerURL)
             try expectSchemaRejection { try store.validateAccessAndSchema() }
-            try expectSchemaRejection { _ = try store.arrivalBaseline(authenticationKey: Data(repeating: 1, count: 32)) }
+            try expectSchemaRejection { _ = try store.arrivalBaseline() }
             try expectSchemaRejection { _ = try store.needsCloudTrigger() }
             try expectSchemaRejection {
                 _ = try store.insertBrowserVisit(
@@ -247,10 +246,9 @@ struct SafariSyncCoreIntegrationTests {
     static func rechecksSchemaInsideWriteTransaction() throws {
         let fixture = try HistoryFixture()
         let store = SafariHistoryStore(databaseURL: fixture.url, ledgerURL: fixture.ledgerURL)
-        let key = Data(repeating: 1, count: 32)
-        let cursor = try store.arrivalBaseline(authenticationKey: key)
+        let cursor = try store.arrivalBaseline()
         try fixture.exec("CREATE UNIQUE INDEX unexpected_index ON history_visits(title)")
-        try expectSchemaRejection { _ = try store.newVisits(after: cursor, authenticationKey: key) }
+        try expectSchemaRejection { _ = try store.newVisits(after: cursor) }
         try expectSchemaRejection {
             _ = try store.insertBrowserVisit(eventID: "retry-schema", url: URL(string: "https://example.com/retry")!, title: nil, deliveredAt: .now)
         }
@@ -322,8 +320,7 @@ struct SafariSyncCoreIntegrationTests {
         let fixture = try HistoryFixture()
         let service = AgentService(
             history: SafariHistoryStore(databaseURL: fixture.url, ledgerURL: fixture.ledgerURL),
-            stateURL: fixture.stateURL,
-            secret: Data(repeating: 19, count: 32)
+            stateURL: fixture.stateURL
         )
         _ = try service.selectProfile("chrome:title-test")
         let publish = try JSONSerialization.data(withJSONObject: [
@@ -351,8 +348,7 @@ struct SafariSyncCoreIntegrationTests {
         let history = SafariHistoryStore(databaseURL: fixture.url, ledgerURL: fixture.ledgerURL)
         let service = AgentService(
             history: history,
-            stateURL: fixture.stateURL,
-            secret: Data(repeating: 7, count: 32)
+            stateURL: fixture.stateURL
         )
         try expect(try service.selectProfile("edge:Default"), "ACTIVE", "initial profile")
         try expect(try service.status().activeProfileID, "edge:Default", "status active profile")
@@ -385,8 +381,7 @@ struct SafariSyncCoreIntegrationTests {
         let fixture = try HistoryFixture()
         let service = AgentService(
             history: SafariHistoryStore(databaseURL: fixture.url, ledgerURL: fixture.ledgerURL),
-            stateURL: fixture.stateURL,
-            secret: Data(repeating: 5, count: 32)
+            stateURL: fixture.stateURL
         )
         let discovery = try JSONSerialization.data(withJSONObject: [
             "version": 1,
@@ -408,11 +403,9 @@ struct SafariSyncCoreIntegrationTests {
 
     static func recoveryOutcomeIsIdempotent() throws {
         let fixture = try HistoryFixture()
-        let secret = Data(repeating: 13, count: 32)
         let service = AgentService(
             history: SafariHistoryStore(databaseURL: fixture.url, ledgerURL: fixture.ledgerURL),
-            stateURL: fixture.stateURL,
-            secret: secret
+            stateURL: fixture.stateURL
         )
         _ = try service.selectProfile("chrome:Default")
         try fixture.insertSafariVisit(url: "https://example.com/recovery")
@@ -439,14 +432,12 @@ struct SafariSyncCoreIntegrationTests {
         }
         try expect(try service.status().recoveryCount, 1, "single recovery record")
 
-        let key = SymmetricKey(data: SHA256.hash(data: secret + Data("agent-state-v1".utf8)))
-        let sealed = try AES.GCM.SealedBox(combined: Data(contentsOf: fixture.stateURL))
-        var stored = try JSONSerialization.jsonObject(with: AES.GCM.open(sealed, using: key)) as! [String: Any]
+        var stored = try JSONSerialization.jsonObject(with: Data(contentsOf: fixture.stateURL)) as! [String: Any]
         var recovery = stored["recovery"] as! [[String: Any]]
         recovery[0]["nextRetryAt"] = -1_000_000
         stored["recovery"] = recovery
         let updated = try JSONSerialization.data(withJSONObject: stored)
-        try AES.GCM.seal(updated, using: key).combined!.write(to: fixture.stateURL)
+        try updated.write(to: fixture.stateURL)
 
         let retryPage = try JSONSerialization.jsonObject(with: service.browserExchange(pull)) as! [String: Any]
         try expect((retryPage["events"] as? [[String: Any]])?.count, 1, "scheduled recovery retry")
@@ -471,16 +462,15 @@ struct SafariSyncCoreIntegrationTests {
 
     static func classifiesHistoryCursorFailures() throws {
         let fixture = try HistoryFixture()
-        let key = Data(repeating: 21, count: 32)
         let store = SafariHistoryStore(databaseURL: fixture.url, ledgerURL: fixture.ledgerURL)
-        let baseline = try store.arrivalBaseline(authenticationKey: key)
+        let baseline = try store.arrivalBaseline()
 
         do {
             _ = try store.newVisits(after: SafariArrivalCursor(
                 databaseIdentity: "different-database",
                 visitID: baseline.visitID,
                 rowAuthenticator: baseline.rowAuthenticator
-            ), authenticationKey: key)
+            ))
             throw IntegrationFailure.assertion("database identity change was accepted")
         } catch SafariHistoryError.historyIdentityChanged {
             try expect(
@@ -495,7 +485,7 @@ struct SafariSyncCoreIntegrationTests {
                 databaseIdentity: baseline.databaseIdentity,
                 visitID: baseline.visitID,
                 rowAuthenticator: Data(repeating: 0, count: 32)
-            ), authenticationKey: key)
+            ))
             throw IntegrationFailure.assertion("invalid history anchor was accepted")
         } catch SafariHistoryError.historyAnchorInvalid {
             try expect(
@@ -549,8 +539,7 @@ struct SafariSyncCoreIntegrationTests {
         let fixture = try HistoryFixture()
         let service = AgentService(
             history: SafariHistoryStore(databaseURL: fixture.url, ledgerURL: fixture.ledgerURL),
-            stateURL: fixture.stateURL,
-            secret: Data(repeating: 22, count: 32)
+            stateURL: fixture.stateURL
         )
         _ = try service.selectProfile("chrome:Default")
         let delivered = try browserMessage([
@@ -599,11 +588,9 @@ struct SafariSyncCoreIntegrationTests {
 
     static func stateResetPreservesHistoryAndDeliveryLedger() throws {
         let fixture = try HistoryFixture()
-        let secret = Data(repeating: 23, count: 32)
         let service = AgentService(
             history: SafariHistoryStore(databaseURL: fixture.url, ledgerURL: fixture.ledgerURL),
-            stateURL: fixture.stateURL,
-            secret: secret
+            stateURL: fixture.stateURL
         )
         _ = try service.selectProfile("edge:Default")
         let publish = try browserMessage([
@@ -631,6 +618,8 @@ struct SafariSyncCoreIntegrationTests {
 
         try service.resetAgentState()
         try expect(try service.status().activeProfileID, nil, "state reset clears unreadable profile")
+        try expect(try service.status().enabled, false, "reset leaves routing off")
+        try service.setSyncEnabled(true)
         _ = try service.selectProfile("edge:Default")
         let replay = try JSONSerialization.jsonObject(with: service.browserExchange(publish)) as! [String: Any]
         try expect(replay["status"] as? String, "ACCEPTED", "ledger replay receipt")
@@ -647,8 +636,7 @@ struct SafariSyncCoreIntegrationTests {
         let fixture = try HistoryFixture()
         let service = AgentService(
             history: SafariHistoryStore(databaseURL: fixture.url, ledgerURL: fixture.ledgerURL),
-            stateURL: fixture.stateURL,
-            secret: Data(repeating: 6, count: 32)
+            stateURL: fixture.stateURL
         )
         for index in 0..<33 {
             let message = try JSONSerialization.data(withJSONObject: [
@@ -675,13 +663,12 @@ struct SafariSyncCoreIntegrationTests {
         try expect(response["code"] as? String, "INVALID_MESSAGE", "oversized profile ID")
     }
 
-    static func keyLossReportsUnrecoverableWork() throws {
+    static func migratesPendingWorkAcrossRestart() throws {
         let fixture = try HistoryFixture()
         let history = SafariHistoryStore(databaseURL: fixture.url, ledgerURL: fixture.ledgerURL)
         let service = AgentService(
             history: history,
-            stateURL: fixture.stateURL,
-            secret: Data(repeating: 3, count: 32)
+            stateURL: fixture.stateURL
         )
         _ = try service.selectProfile("edge:Default")
         try fixture.insertSafariVisit(url: "https://example.com/unresolved")
@@ -695,14 +682,52 @@ struct SafariSyncCoreIntegrationTests {
         ])
         _ = try service.browserExchange(pull)
 
-        let serviceWithLostKey = AgentService(
-            history: history,
-            stateURL: fixture.stateURL,
-            secret: Data(repeating: 9, count: 32)
-        )
-        let status = try serviceWithLostKey.status()
-        try expect(status.issueCode, "stateUnreadable", "key loss status")
-        try expect(status.unrecoverableCount, 1, "key loss unresolved count")
+        let secret = Data(repeating: 3, count: 32)
+        let key = SymmetricKey(data: SHA256.hash(data: secret + Data("agent-state-v1".utf8)))
+        var state = try JSONSerialization.jsonObject(with: Data(contentsOf: fixture.stateURL)) as! [String: Any]
+        var cursor = state["cursor"] as! [String: Any]
+        let anchor = Data("1\nhttps://example.com/unresolved\n\(Double(900000000).bitPattern)".utf8)
+        cursor["rowAuthenticator"] = Data(HMAC<SHA256>.authenticationCode(for: anchor, using: SymmetricKey(data: secret))).base64EncodedString()
+        state["cursor"] = cursor
+        let ciphertext = try AES.GCM.seal(JSONSerialization.data(withJSONObject: state), using: key).combined!
+        try ciphertext.write(to: fixture.legacyStateURL)
+        try FileManager.default.removeItem(at: fixture.stateURL)
+        try FileManager.default.moveItem(at: fixture.stateURL.appendingPathExtension("unresolved-count"),
+            to: fixture.legacyStateURL.appendingPathExtension("unresolved-count"))
+        do {
+            try service.migrateLegacyState { Data(repeating: 9, count: 32) }
+            throw IntegrationFailure.assertion("incorrect legacy key accepted")
+        } catch CryptoKitError.authenticationFailure { }
+        try expect(try service.status().issueCode, "stateUnreadable", "key loss status")
+        try expect(try service.status().unrecoverableCount, 1, "key loss unresolved count")
+        try expect(try Data(contentsOf: fixture.legacyStateURL), ciphertext, "failed migration preserves legacy state")
+        try fixture.insertSafariVisit(url: "https://example.com/later")
+        try service.migrateLegacyState { secret }
+        try expect(try service.inspectSafariCursor()?.anchorState, "matches", "old cursor digest converted")
+        try expect(try service.inspectSafariCursor()?.visitsAfterCursorID, 1, "old cursor does not advance")
+        let restarted = AgentService(history: history, stateURL: fixture.stateURL)
+        try restarted.migrateLegacyState { throw IntegrationFailure.assertion("repeat Keychain access") }
+        try expect(try restarted.status().pendingSafariToBrowser, 1, "pending delivery survives migration and restart")
+        let page = try JSONSerialization.jsonObject(with: restarted.browserExchange(pull)) as! [String: Any]
+        let events = page["events"] as! [[String: Any]]
+        try expect(events.map { $0["url"] as? String }, ["https://example.com/unresolved", "https://example.com/later"],
+                   "migrated queue is followed by visits after the original anchor")
+        let first = events[0]
+        let ack = try browserMessage(["version": 1, "operation": "ack", "stream": "safariToBrowser",
+                                      "profileId": "edge:Default", "throughSequence": first["sequence"]!])
+        _ = try restarted.browserExchange(ack)
+        try ciphertext.write(to: fixture.legacyStateURL)
+        let afterAck = AgentService(history: history, stateURL: fixture.stateURL)
+        try afterAck.migrateLegacyState { throw IntegrationFailure.assertion("retry requested the legacy key") }
+        let afterPage = try JSONSerialization.jsonObject(with: afterAck.browserExchange(pull)) as! [String: Any]
+        let afterEvents = afterPage["events"] as! [[String: Any]]
+        try expect(afterEvents.map { $0["url"] as? String }, ["https://example.com/later"], "acknowledged work stays delivered after restart")
+        try expect(FileManager.default.fileExists(atPath: fixture.legacyStateURL.path), false, "obsolete sealed state removed")
+        for file in [fixture.stateURL, fixture.stateURL.appendingPathExtension("unresolved-count")] {
+            let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+            try expect(attrs[.posixPermissions] as? NSNumber, NSNumber(value: 0o600), "owner-only state")
+        }
+
     }
 
     static func migratesVersionOneAgentState() throws {
@@ -722,17 +747,16 @@ struct SafariSyncCoreIntegrationTests {
         let plaintext = try JSONSerialization.data(withJSONObject: legacy)
         let key = SymmetricKey(data: SHA256.hash(data: secret + Data("agent-state-v1".utf8)))
         let sealed = try AES.GCM.seal(plaintext, using: key).combined!
-        try sealed.write(to: fixture.stateURL)
+        try sealed.write(to: fixture.legacyStateURL)
 
         let service = AgentService(
             history: SafariHistoryStore(databaseURL: fixture.url, ledgerURL: fixture.ledgerURL),
-            stateURL: fixture.stateURL,
-            secret: secret
+            stateURL: fixture.stateURL
         )
+        try service.migrateLegacyState { secret }
         try expect(try service.status().activeProfileID, "edge:Existing", "v1 active profile")
         _ = try service.selectProfile("edge:Existing")
-        let migratedBox = try AES.GCM.SealedBox(combined: Data(contentsOf: fixture.stateURL))
-        let migrated = try JSONSerialization.jsonObject(with: AES.GCM.open(migratedBox, using: key)) as! [String: Any]
+        let migrated = try JSONSerialization.jsonObject(with: Data(contentsOf: fixture.stateURL)) as! [String: Any]
         try expect(migrated["schemaVersion"] as? Int, 3, "migrated schema version")
         try expect(migrated["stagingProfileID"] as? String, nil, "staging state removed")
     }
@@ -747,15 +771,16 @@ struct SafariSyncCoreIntegrationTests {
         ])
         let key = SymmetricKey(data: SHA256.hash(data: secret + Data("agent-state-v1".utf8)))
         let sealed = try AES.GCM.seal(future, using: key).combined!
-        try sealed.write(to: fixture.stateURL)
-        let original = try Data(contentsOf: fixture.stateURL)
+        try sealed.write(to: fixture.legacyStateURL)
+        let original = try Data(contentsOf: fixture.legacyStateURL)
         let service = AgentService(
             history: SafariHistoryStore(databaseURL: fixture.url, ledgerURL: fixture.ledgerURL),
-            stateURL: fixture.stateURL,
-            secret: secret
+            stateURL: fixture.stateURL
         )
+        do { try service.migrateLegacyState { secret }; throw IntegrationFailure.assertion("future schema accepted") }
+        catch is DecodingError { }
         try expect(try service.status().issueCode, "stateUnreadable", "future schema is rejected")
-        try expect(try Data(contentsOf: fixture.stateURL), original, "future state is not rewritten")
+        try expect(try Data(contentsOf: fixture.legacyStateURL), original, "future state is not rewritten")
     }
 
     static func ipcSecretRequiresOwnerOnlyRegularFile() throws {
@@ -924,6 +949,7 @@ final class HistoryFixture {
     let url: URL
     let ledgerURL: URL
     let stateURL: URL
+    var legacyStateURL: URL { stateURL.deletingPathExtension().appendingPathExtension("sealed") }
     private var db: OpaquePointer?
 
     init(schemaTransform: (String) -> String = { $0 }) throws {
@@ -946,6 +972,8 @@ final class HistoryFixture {
         sqlite3_close(db)
         try? FileManager.default.removeItem(at: url)
         try? FileManager.default.removeItem(at: ledgerURL)
+        try? FileManager.default.removeItem(at: legacyStateURL)
+        try? FileManager.default.removeItem(at: legacyStateURL.appendingPathExtension("unresolved-count"))
         try? FileManager.default.removeItem(at: stateURL)
         try? FileManager.default.removeItem(at: stateURL.appendingPathExtension("unresolved-count"))
     }

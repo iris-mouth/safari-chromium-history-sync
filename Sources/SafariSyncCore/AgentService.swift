@@ -80,20 +80,34 @@ public final class AgentService: @unchecked Sendable {
 
     private let collector: HistoryCollector?
     private let history: SafariHistoryStore
-    private let persistence: EncryptedStateStore<State>
-    private let authenticationKey: Data
+    private let persistence: SyncStateStore<State>
     private let agentBuild: String?
     private let compatibility: RuntimeCompatibility?
     private let lock = NSLock()
     private var observedProfiles: [String: ObservedProfile] = [:]
 
-    public init(history: SafariHistoryStore, stateURL: URL, secret: Data, agentBuild: String? = nil, compatibility: RuntimeCompatibility? = nil, collector: HistoryCollector? = nil) {
+    public init(history: SafariHistoryStore, stateURL: URL, agentBuild: String? = nil, compatibility: RuntimeCompatibility? = nil, collector: HistoryCollector? = nil) {
         self.collector = collector
         self.history = history
-        self.persistence = EncryptedStateStore(url: stateURL, secret: secret)
-        self.authenticationKey = secret
+        self.persistence = SyncStateStore(url: stateURL)
         self.agentBuild = agentBuild
         self.compatibility = compatibility
+    }
+
+    public func migrateLegacyState(loadSecret: () throws -> Data) throws {
+        try lock.withLock {
+            guard FileManager.default.fileExists(atPath: persistence.legacyURL.path) else { return }
+            if FileManager.default.fileExists(atPath: persistence.url.path) {
+                guard let state = try persistence.load() else { throw IPCError.invalidFrame }
+                try persist(state)
+            } else {
+                let secret = try loadSecret()
+                var state = try persistence.legacyState(secret: secret)
+                if let cursor = state.cursor { state.cursor = try history.migratedCursor(cursor, secret: secret) }
+                try persist(state)
+            }
+            try persistence.finishMigration()
+        }
     }
 
     public func browserExchange(_ data: Data) throws -> Data {
@@ -158,8 +172,7 @@ public final class AgentService: @unchecked Sendable {
                         url: event.url,
                         title: event.title,
                         deliveredAt: .now,
-                        validating: cursor,
-                        authenticationKey: authenticationKey
+                        validating: cursor
                     )
                     state.deliveredSafariVisitIDs.insert(receipt.visitID)
                     try state.cloud.recordLocalDelivery(id: event.eventID, visitID: String(receipt.visitID),
@@ -384,7 +397,7 @@ public final class AgentService: @unchecked Sendable {
             return (id, entry.url, time)
         }
         let fresh = candidates.filter { $0.browser == "safari" }.map { ($0.nativeID, $0.url, $0.visitTime) }
-        let live = try history.currentVisits(pending + fresh, cursor: cursor, authenticationKey: authenticationKey)
+        let live = try history.currentVisits(pending + fresh, cursor: cursor)
         let inspected = Set(window.map(\.eventID))
 
         let outbox = try state.outbox.filter { entry in
@@ -425,7 +438,7 @@ public final class AgentService: @unchecked Sendable {
                     if state.cloud.deliveries.contains(where: { $0.profileID == profile && $0.provider == .browser && $0.url == visit.url && $0.localAppliedAt == nil && !$0.suppressed }) { continue }
                     try state.cloud.reserve(id: visit.event, profileID: profile, provider: .safari, url: visit.url, now: .now, title: visit.title)
                     try persist(state)
-                    let receipt = try history.insertBrowserVisit(eventID: visit.event, url: visit.url, title: visit.title, deliveredAt: .now, validating: cursor, authenticationKey: authenticationKey)
+                    let receipt = try history.insertBrowserVisit(eventID: visit.event, url: visit.url, title: visit.title, deliveredAt: .now, validating: cursor)
                     state.deliveredSafariVisitIDs.insert(receipt.visitID)
                     try state.cloud.recordLocalDelivery(id: visit.event, visitID: String(receipt.visitID), time: receipt.deliveredAt, now: .now, generation: receipt.generation, databaseIdentity: cursor.databaseIdentity)
                 }
@@ -440,7 +453,7 @@ public final class AgentService: @unchecked Sendable {
     public func inspectSafariCursor() throws -> SafariCursorInspection? {
         try lock.withLock {
             guard let cursor = try persistence.load()?.cursor else { return nil }
-            return try history.inspectCursor(cursor, authenticationKey: authenticationKey)
+            return try history.inspectCursor(cursor)
         }
     }
 
@@ -449,7 +462,7 @@ public final class AgentService: @unchecked Sendable {
             var state = try persistence.load() ?? State()
             state.activeProfileID = profileID
             if state.cursor == nil {
-                state.cursor = try history.arrivalBaseline(authenticationKey: authenticationKey)
+                state.cursor = try history.arrivalBaseline()
             }
             try persist(state)
             return "ACTIVE"
@@ -459,18 +472,20 @@ public final class AgentService: @unchecked Sendable {
     public func resetSafariCursor() throws {
         try lock.withLock {
             var state = try persistence.load() ?? State()
-            state.cursor = try history.arrivalBaseline(authenticationKey: authenticationKey)
+            state.cursor = try history.arrivalBaseline()
             try persist(state)
         }
     }
 
     public func resetAgentState() throws {
         try lock.withLock {
-            let baseline = try history.arrivalBaseline(authenticationKey: authenticationKey)
-            try persistence.removeStateAndUnresolvedCount()
+            let baseline = try history.arrivalBaseline()
             var state = State()
+            state.enabled = false
             state.cursor = baseline
+            try collector?.resetRouting()
             try persist(state)
+            try persistence.finishMigration()
         }
     }
 
@@ -484,7 +499,7 @@ public final class AgentService: @unchecked Sendable {
                     enabled: false,
                     activeProfileID: nil,
                     runtimeState: "blocked",
-                    issueCode: AgentIssueCode.stateUnreadable,
+                    issueCode: AgentIssueCode.forStateError(error),
                     agentBuild: agentBuild,
                     compatibility: compatibility,
                     connectedProfiles: descriptors(activeProfileID: nil),
@@ -598,13 +613,12 @@ public final class AgentService: @unchecked Sendable {
 
     private func harvestSafariVisits(state: inout State, profileID: String) throws {
         if state.cursor == nil {
-            state.cursor = try history.arrivalBaseline(authenticationKey: authenticationKey)
+            state.cursor = try history.arrivalBaseline()
             return
         }
         guard let cursor = state.cursor else { return }
         let arrival = try history.newVisits(
             after: cursor,
-            authenticationKey: authenticationKey,
             limit: safariSyncMaximumPageSize
         )
         for visit in arrival.events where !state.deliveredSafariVisitIDs.contains(visit.visitID)
@@ -746,7 +760,7 @@ public final class AgentService: @unchecked Sendable {
         let identity = try history.cloudSnapshot(deliveries: []).databaseIdentity
         for entry in queued.prefix(128) {
             let receipt = try history.insertBrowserVisit(eventID: entry.id, url: entry.url, title: entry.title,
-                deliveredAt: now, validating: cursor, authenticationKey: authenticationKey)
+                deliveredAt: now, validating: cursor)
             state.deliveredSafariVisitIDs.insert(receipt.visitID)
             try state.cloud.recordLocalDelivery(id: entry.id, visitID: String(receipt.visitID), time: receipt.deliveredAt,
                 now: now, generation: receipt.generation, databaseIdentity: identity)
@@ -755,7 +769,7 @@ public final class AgentService: @unchecked Sendable {
 
     private func safariWriteCursor(state: inout State) throws -> SafariArrivalCursor {
         if let cursor = state.cursor { return cursor }
-        let cursor = try history.arrivalBaseline(authenticationKey: authenticationKey)
+        let cursor = try history.arrivalBaseline()
         state.cursor = cursor
         try persist(state)
         return cursor

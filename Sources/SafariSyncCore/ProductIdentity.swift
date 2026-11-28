@@ -1,4 +1,6 @@
+import CryptoKit
 import Foundation
+import Security
 
 public enum ProductIdentity {
     public static let productName = "Safari Chromium History Sync"
@@ -21,6 +23,17 @@ public enum AgentIssueCode {
     public static let safariAccessUnavailable = "safariAccessUnavailable"
     public static let keychainUnavailable = "keychainUnavailable"
     public static let stateUnreadable = "stateUnreadable"
+    public static let stateStorageUnavailable = "stateStorageUnavailable"
+
+    public static func forStateError(_ error: Error) -> String {
+        switch error {
+        case is DecodingError, is CryptoKitError, IPCError.invalidFrame, IPCError.keyUnavailable(errSecItemNotFound):
+            stateUnreadable
+        default:
+            stateStorageUnavailable
+        }
+    }
+
     public static let collectionUnavailable = "collectionUnavailable"
 
     public static func forHistoryError(_ error: SafariHistoryError) -> String {

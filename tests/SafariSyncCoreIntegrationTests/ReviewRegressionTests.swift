@@ -1,5 +1,4 @@
 import CSQLite
-import CryptoKit
 import Foundation
 import SafariSyncCore
 
@@ -19,11 +18,9 @@ enum ReviewRegressionTests {
     }
 
     private static func rewriteState(_ fixture: HistoryFixture, _ edit: (inout [String: Any]) throws -> Void) throws {
-        let key = SymmetricKey(data: SHA256.hash(data: CloudDeliveryTests.secret + Data("agent-state-v1".utf8)))
-        let box = try AES.GCM.SealedBox(combined: Data(contentsOf: fixture.stateURL))
-        var state = try JSONSerialization.jsonObject(with: AES.GCM.open(box, using: key)) as! [String: Any]
+        var state = try JSONSerialization.jsonObject(with: Data(contentsOf: fixture.stateURL)) as! [String: Any]
         try edit(&state)
-        try AES.GCM.seal(JSONSerialization.data(withJSONObject: state), using: key).combined!.write(to: fixture.stateURL)
+        try JSONSerialization.data(withJSONObject: state).write(to: fixture.stateURL)
     }
 
     private static func visitCount(_ url: URL) throws -> Int64 {

@@ -57,7 +57,7 @@ with tempfile.TemporaryDirectory(prefix="history-delay-") as tmp:
                 deletion_delay = time.monotonic() - started
             if new_delay is not None and deletion_delay is not None: break
             time.sleep(.5)
-        result = {"conditions":"Synthetic 100,000-visit Chromium SQLite; a benchmark worker using the same 30-second full-scan interval as the Agent; localhost HTTP; one source; polling every 0.5 seconds. Timing begins immediately after the source transaction commits.", "new_visit_seconds":new_delay, "deletion_seconds":deletion_delay, "initial_collection_seconds":float(line.split()[1])}
+        result = {"conditions":"Synthetic 100,000-visit Chromium SQLite; a benchmark worker using the same 30-second change-check interval as the Agent; localhost HTTP; one source; polling every 0.5 seconds. Timing begins immediately after the source transaction commits.", "new_visit_seconds":new_delay, "deletion_seconds":deletion_delay, "initial_collection_seconds":float(line.split()[1])}
         if new_delay is None or deletion_delay is None: raise RuntimeError("changes not observed within 80 seconds")
         path = args.output
         path.write_text(json.dumps(result, indent=2) + "\n")

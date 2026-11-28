@@ -37,7 +37,6 @@ test("product identifiers and bundle names remain consistent", async () => {
   assert.match(agentInfo, /<string>Safari Chromium History Sync Agent<\/string>/);
   assert.match(packaging, /Safari Chromium History Sync Agent\.app/);
   assert.match(packaging, /PACKAGE_IDENTIFIER="io\.github\.irismouth\.safari-chromium-history-sync\.pkg"/);
-  assert.doesNotMatch(packaging, /NOTARY_PROFILE|INSTALLER_IDENTITY|CODESIGN_IDENTITY/);
   assert.match(worker, /const HOST = "io\.github\.irismouth\.safari_chromium_history_sync"/);
   assert.match(setup, /ProductIdentity\.nativeMessagingHost/);
   assert.match(menu, /ProductIdentity\.menuBarLabel/);

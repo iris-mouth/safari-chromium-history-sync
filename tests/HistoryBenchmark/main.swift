@@ -16,7 +16,7 @@ do {
     fflush(stdout)
     let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "benchmark.collection"))
     timer.schedule(deadline: .now() + 30, repeating: 30)
-    timer.setEventHandler { @Sendable in try? collector.collectAll() }
+    timer.setEventHandler { @Sendable in try? collector.collectAll(reuseScansFor: .seconds(15 * 60)) }
     timer.resume()
     dispatchMain()
 } catch {

@@ -56,7 +56,7 @@
 "Resolve the sync issue and select a browser to sync." = "Resolve the sync issue and select a browser to sync.";
 "Open Access Settings" = "Open Access Settings";
 "Resume from Current History" = "Resume from Current History";
-"Reset Sync State & Resume" = "Reset Sync State & Resume";
+"Reset Sync State" = "Reset Sync State";
 "Sync Stopped: Compatibility Check Failed" = "Sync Stopped: Compatibility Check Failed";
 "Sync Stopped: Safari History Database Replaced" = "Sync Stopped: Safari History Database Replaced";
 "Sync Stopped: Safari History Changed" = "Sync Stopped: Safari History Changed";
@@ -72,7 +72,7 @@
 "Sync is stopped because compatibility checks failed. Pending deliveries are preserved." = "Sync is stopped because compatibility checks failed. Pending deliveries are preserved.";
 "This version has a verified receiving-device sync result in this environment." = "This version has a verified receiving-device sync result in this environment.";
 "Compatibility checks passed. Receiving-device sync with this version has not been verified in this environment." = "Compatibility checks passed. Receiving-device sync with this version has not been verified in this environment.";
-"Sync Resumed" = "Sync Resumed";
+"Recovery Complete" = "Recovery Complete";
 "History Collection" = "History Collection";
 "Choose the browsers and profiles to keep in the history viewer. Removing a source removes its collected records. Pausing collection keeps them." = "Choose the browsers and profiles to keep in the history viewer. Removing a source removes its collected records. Pausing collection keeps them.";
 "Save" = "Save";
@@ -154,9 +154,9 @@
 "Review delivered history and sync progress here. Check arrival in your iPhone or iPad's history. Expand Show Tests & Advanced Actions to add test history or resend a visit." = "Review delivered history and sync progress here. Check arrival in your iPhone or iPad's history. Expand Show Tests & Advanced Actions to add test history or resend a visit.";
 "The macOS runtime, Safari history database structure, or sync state is unsupported. Pending deliveries are preserved. Check for a compatible app update." = "The macOS runtime, Safari history database structure, or sync state is unsupported. Pending deliveries are preserved. Check for a compatible app update.";
 "Safari history was replaced or changed. Resume from the current end of history to sync new visits without importing older history again. The selected browser, pending deliveries, and retry records are preserved." = "Safari history was replaced or changed. Resume from the current end of history to sync new visits without importing older history again. The selected browser, pending deliveries, and retry records are preserved.";
-"Saved sync state could not be read. Resetting it may discard pending deliveries and the browser selection. Safari and Chrome/Edge browsing history is preserved, and sync restarts from the current end of history." = "Saved sync state could not be read. Resetting it may discard pending deliveries and the browser selection. Safari and Chrome/Edge browsing history is preserved, and sync restarts from the current end of history.";
-"Sync resumed from the current end of Safari history. Pending deliveries are preserved." = "Sync resumed from the current end of Safari history. Pending deliveries are preserved.";
-"Sync state was reset and sync resumed from the current end of Safari history. Safari and Chrome/Edge browsing history is preserved." = "Sync state was reset and sync resumed from the current end of Safari history. Safari and Chrome/Edge browsing history is preserved.";
+"Resetting the unreadable sync state discards its pending deliveries and saved sync preferences. Browser history is preserved. You can then turn sync on again." = "Resetting the unreadable sync state discards its pending deliveries and saved sync preferences. Browser history is preserved. You can then turn sync on again.";
+"The sync position now matches the current Safari history. Pending deliveries are preserved." = "The sync position now matches the current Safari history. Pending deliveries are preserved.";
+"Sync state was reset. Turn on Browser Sync when you are ready." = "Sync state was reset. Turn on Browser Sync when you are ready.";
 "Enter your Tailscale login and the HTTPS URL served by Tailscale Serve. Only requests from this login are accepted. Configure Serve separately before opening the viewer." = "Enter your Tailscale login and the HTTPS URL served by Tailscale Serve. Only requests from this login are accepted. Configure Serve separately before opening the viewer.";
 "Adding a test URL or resending it creates a new history visit. Review the destination and changes before confirming. Search the device's history for the selected URL before recording arrival." = "Adding a test URL or resending it creates a new history visit. Review the destination and changes before confirming. Search the device's history for the selected URL before recording arrival.";
 "Reload the Chrome/Edge extension bundled with the app, then refresh the display." = "Reload the Chrome/Edge extension bundled with the app, then refresh the display.";
@@ -230,7 +230,7 @@
 "PAIR_NOT_READY" = "Select a profile, enable collection and wait for both sources to finish collecting.";
 "PAIR_CHANGED" = "The selection changed. Reopen settings and check the selected profile.";
 "SOURCE_NOT_READY" = "Collect both sources successfully before enabling sync.";
-"SAFARI_CURSOR_CHANGED" = "Safari history changed. Review the sync issue in General settings.";
+"SAFARI_CURSOR_CHANGED" = "Resume from the current Safari history in Browser Sync settings.";
 "Extension not connected" = "Extension not connected";
 "Extension connected" = "Extension connected";
 "Select a profile in History Collection." = "Select a profile in History Collection.";
@@ -281,3 +281,4 @@
 "Check Full Disk Access for %@ in System Settings, then restart the history service in Settings → General." = "Check Full Disk Access for %@ in System Settings, then restart the history service in Settings → General.";
 "Check the Keychain lock and access permissions, then restart the history service in Settings → General." = "Check the Keychain lock and access permissions, then restart the history service in Settings → General.";
 "Check the extension setup in Settings → General." = "Check the extension setup in Settings → General.";
+"Sync storage unavailable. Check free space and file permissions, then restart the history service." = "Sync storage unavailable. Check free space and file permissions, then restart the history service.";

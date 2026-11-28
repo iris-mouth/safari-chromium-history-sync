@@ -29,9 +29,13 @@ shasum -a 256 -c SHA256SUMS.txt
 5. Enable browser sync only if you want to copy new visits between browsers.
    Collection must be enabled and both initial scans must finish first.
 
-If collection loses access after an upgrade, quit the app, remove its old Full
-Disk Access entry, add the installed parent app again, and reopen it. Approve the
-**SafariSyncAgent** Keychain request if macOS asks to read saved sync settings.
+For a personal Mac, the [local build](CONTRIBUTING.md#build-and-test) uses ad hoc
+signing. After an update, choose **Collect History Now** and check both sources.
+If collection loses access, quit the app, remove its old Full Disk Access entry,
+add the installed parent app again, and reopen it.
+
+When upgrading from encrypted sync state, approve the **SafariSyncAgent**
+Keychain request to carry over pending deliveries. Later launches use the migrated state.
 
 ## Use
 

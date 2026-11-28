@@ -56,7 +56,7 @@
 "Resolve the sync issue and select a browser to sync." = "同期の問題を解決して、同期するブラウザを選んでください。";
 "Open Access Settings" = "アクセス設定を開く";
 "Resume from Current History" = "現在の履歴末尾から再開";
-"Reset Sync State & Resume" = "同期状態をリセットして再開";
+"Reset Sync State" = "同期状態をリセット";
 "Sync Stopped: Compatibility Check Failed" = "同期停止：互換性の確認に失敗";
 "Sync Stopped: Safari History Database Replaced" = "同期停止：Safari の履歴 DB が置き換わりました";
 "Sync Stopped: Safari History Changed" = "同期停止：Safari の履歴が変わりました";
@@ -72,7 +72,7 @@
 "Sync is stopped because compatibility checks failed. Pending deliveries are preserved." = "互換性を確認できないため同期を停止しました。送信待ちの履歴は保持しています。";
 "This version has a verified receiving-device sync result in this environment." = "この環境では受信端末への同期を確認済みです。";
 "Compatibility checks passed. Receiving-device sync with this version has not been verified in this environment." = "互換性確認は完了しました。この環境での受信端末への同期は未確認です。";
-"Sync Resumed" = "同期を再開しました";
+"Recovery Complete" = "復旧しました";
 "History Collection" = "履歴の収集";
 "Choose the browsers and profiles to keep in the history viewer. Removing a source removes its collected records. Pausing collection keeps them." = "Viewer に表示するブラウザとプロフィールを選んでください。対象から外すと収集済みの記録を Viewer から削除します。一時停止の場合は保持します。";
 "Save" = "保存";
@@ -154,9 +154,9 @@
 "Review delivered history and sync progress here. Check arrival in your iPhone or iPad's history. Expand Show Tests & Advanced Actions to add test history or resend a visit." = "送信した履歴と同期状況を確認できます。到着の確認には iPhone または iPad の履歴を使ってください。テスト履歴の追加と再送は「テストと詳細操作を表示」から行えます。";
 "The macOS runtime, Safari history database structure, or sync state is unsupported. Pending deliveries are preserved. Check for a compatible app update." = "現在の macOS、Safari の履歴構造、または同期状態に対応していません。送信待ちは保持しています。アップデートを確認してください。";
 "Safari history was replaced or changed. Resume from the current end of history to sync new visits without importing older history again. The selected browser, pending deliveries, and retry records are preserved." = "Safari の履歴が置き換わったか、変更されました。現在の末尾から再開すると新しい訪問だけを同期します。選択したブラウザ・送信待ち・再試行の記録は保持します。";
-"Saved sync state could not be read. Resetting it may discard pending deliveries and the browser selection. Safari and Chrome/Edge browsing history is preserved, and sync restarts from the current end of history." = "保存した同期状態を読み取れません。リセットすると送信待ちとブラウザの選択を失う場合があります。各ブラウザの履歴は保持し、現在の履歴末尾から同期を再開します。";
-"Sync resumed from the current end of Safari history. Pending deliveries are preserved." = "Safari の現在の履歴末尾から同期を再開しました。送信待ちは保持しています。";
-"Sync state was reset and sync resumed from the current end of Safari history. Safari and Chrome/Edge browsing history is preserved." = "同期状態をリセットし、Safari の現在の履歴末尾から再開しました。Safari と Chrome・Edge の履歴は保持しています。";
+"Resetting the unreadable sync state discards its pending deliveries and saved sync preferences. Browser history is preserved. You can then turn sync on again." = "読み取れない同期状態をリセットすると、その中の送信待ちと同期設定を破棄します。各ブラウザの履歴は保持されます。リセット後に同期をオンにできます。";
+"The sync position now matches the current Safari history. Pending deliveries are preserved." = "同期の基準位置を現在のSafari履歴に合わせました。送信待ちは保持しています。";
+"Sync state was reset. Turn on Browser Sync when you are ready." = "同期状態をリセットしました。準備ができたらブラウザ同期をオンにしてください。";
 "Enter your Tailscale login and the HTTPS URL served by Tailscale Serve. Only requests from this login are accepted. Configure Serve separately before opening the viewer." = "Tailscale のログイン名と Viewer の HTTPS URL を入力してください。設定した Tailscale ユーザーの端末から開けます。";
 "Adding a test URL or resending it creates a new history visit. Review the destination and changes before confirming. Search the device's history for the selected URL before recording arrival." = "テスト URL の追加や再送は新しい訪問を作成します。送信先と変更を確認してください。到着を記録する前に、端末の履歴から選択した URL を検索してください。";
 "Reload the Chrome/Edge extension bundled with the app, then refresh the display." = "アプリ同梱の Chrome・Edge 拡張を再読み込みしてから、表示を更新してください。";
@@ -230,7 +230,7 @@
 "PAIR_NOT_READY" = "プロファイルを選んで収集を有効にし、両方の初回収集が終わるまでお待ちください。";
 "PAIR_CHANGED" = "設定を開き直して選択中のプロファイルを確認してください。";
 "SOURCE_NOT_READY" = "両方の収集元で履歴を取得してから同期をオンにしてください。";
-"SAFARI_CURSOR_CHANGED" = "Safari の履歴が変更されています。「一般」で同期の問題を確認してください。";
+"SAFARI_CURSOR_CHANGED" = "「ブラウザ同期」で現在のSafari履歴から再開してください。";
 "Extension not connected" = "拡張は未接続";
 "Extension connected" = "拡張は接続済み";
 "Select a profile in History Collection." = "「履歴収集」でプロファイルを選んでください。";
@@ -281,3 +281,4 @@
 "Check Full Disk Access for %@ in System Settings, then restart the history service in Settings → General." = "システム設定で %@ のフルディスクアクセスを確認し、「設定」→「一般」で履歴サービスを再起動してください。";
 "Check the Keychain lock and access permissions, then restart the history service in Settings → General." = "キーチェーンのロックとアクセス権を確認し、「設定」→「一般」で履歴サービスを再起動してください。";
 "Check the extension setup in Settings → General." = "「設定」→「一般」で拡張の設定を確認してください。";
+"Sync storage unavailable. Check free space and file permissions, then restart the history service." = "同期状態の保存先にアクセスできません。空き容量とファイルのアクセス権を確認して、履歴サービスを再起動してください。";
