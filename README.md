@@ -71,8 +71,9 @@ Dates use Tokyo time. Mac and Web interfaces support Japanese and English.
 - iPhone history must first reach the Mac through the browser's own cloud sync.
   Collection does not force iCloud delivery. Local readiness does not prove
   receiving-device arrival.
-- Pending-delivery login restoration remains tracked in
-  [issue #2](https://github.com/iris-mouth/safari-chromium-history-sync/issues/2).
+- On the tested Mac, History Sync started automatically after login and
+  resumed pending Safari deliveries when Edge opened.
+  [Verification in issue #2](https://github.com/iris-mouth/safari-chromium-history-sync/issues/2)
 
 [Development](CONTRIBUTING.md) · [Private data and security](SECURITY.md)
 
